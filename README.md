@@ -2,7 +2,7 @@
 
 Launch worlds into orbit and hear each one chime.
 
-**[Play Live in Your Browser](https://fausterman.github.io/carillon/)** · [![Deploy to Netlify](https://www.netlify.com/img/deploy/button.svg)](https://app.netlify.com/start/deploy?repository=https://github.com/Fausterman/carillon)
+**[Play on Netlify](https://carillon-sky.netlify.app/)** · **[Play on GitHub Pages](https://fausterman.github.io/carillon/)**
 
 CARILLON is a zero-dependency, zero-network interactive astronomical instrument that turns orbital mechanics into tactile, stereo music — combining a custom WebGL2 celestial observatory (with visual-parity Canvas 2D fallback), symplectic Float64 Velocity-Verlet N-body gravity + analytical Keplerian clockwork, and a 100% procedural Web Audio physical-modeling synthesizer.
 
@@ -10,8 +10,8 @@ CARILLON is a zero-dependency, zero-network interactive astronomical instrument 
 
 ## Play Immediately
 
-- **Live Web App (Desktop & iPhone Safari):** [https://fausterman.github.io/carillon/](https://fausterman.github.io/carillon/)
-- **One-Tap Netlify Deploy:** [Deploy to Netlify](https://app.netlify.com/start/deploy?repository=https://github.com/Fausterman/carillon)
+- **Live on Netlify (Desktop & iPhone Safari):** [https://carillon-sky.netlify.app/](https://carillon-sky.netlify.app/)
+- **Live on GitHub Pages:** [https://fausterman.github.io/carillon/](https://fausterman.github.io/carillon/)
 - **Offline Single-File Bundle (Zero Setup):** Open [`dist/carillon.html`](./dist/carillon.html) directly in Chrome or Safari (`~490 KiB`, self-contained classic script bundle, zero external network requests).
 - **Local Observatory Server:**
   ```bash
