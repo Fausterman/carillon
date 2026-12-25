@@ -18,6 +18,8 @@ import {
   hexToRgba
 } from "./palettes.js";
 import { renderSkySceneTo2D } from "./canvas2d.js";
+import { clampArmBAngleDeg } from "../engine/meridian.js";
+import { sanitizeDedication } from "../engine/blueprint.js";
 
 export const POSTCARD_WIDTH = 1600;
 export const POSTCARD_HEIGHT = 1000;
@@ -42,25 +44,52 @@ export const POSTCARD_BASELINES = Object.freeze({
 
 export const POSTCARD_RATIOS_MAX_WIDTH = 520;
 export const POSTCARD_TITLE_MAX_WIDTH = 760;
-
-// Control chars (\p{Cc}) + Unicode bidi overrides/isolates/marks (RT-S4)
-const UNSAFE_TEXT_RE = /[\u0000-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/g;
+export const POSTCARD_DEDICATION_MAX_WIDTH = 760;
+export const POSTCARD_DEDICATION_MAX_CODEPOINTS = 72;
 
 /**
- * Sanitize postcard text before Canvas 2D fillText (RT-S4):
- * strips control characters and Unicode bidi overrides/isolates, collapses
- * newlines/tabs to spaces, trims, and caps at maxCodePoints Unicode code points.
+ * Sanitize postcard text before Canvas 2D fillText (RT-S4, D-V11-11, MC-11-12(c)):
+ * delegates strictly to the single shared engine sanitizer `sanitizeDedication`
+ * (strips controls, BiDi overrides/isolates, zero-width chars, lone surrogates,
+ * collapses whitespace, trims, and caps by Unicode code points).
  * @param {string} text
  * @param {number} [maxCodePoints=60]
  * @returns {string}
  */
 export function sanitizePostcardText(text, maxCodePoints = 60) {
-  if (typeof text !== "string") return "";
-  const cleaned = text.replace(UNSAFE_TEXT_RE, "").replace(/\s+/g, " ").trim();
-  if (!cleaned) return "";
-  const cps = Array.from(cleaned);
-  if (cps.length <= maxCodePoints) return cleaned;
-  return cps.slice(0, maxCodePoints).join("").trim();
+  return sanitizeDedication(text, maxCodePoints);
+}
+
+/**
+ * Code-point-safe binary-search width truncation with trailing ellipsis ("…", U+2026).
+ * Prevents horizontal glyph squishing (`D-V11-15`, `SHADER_ART_DIRECTION_V1_1 §4.2 #4`)
+ * and never splits UTF-16 surrogate pairs.
+ * @param {CanvasRenderingContext2D | null} ctx
+ * @param {string} text
+ * @param {number} [maxWidthPx=760]
+ * @returns {string}
+ */
+export function truncateCanvasTextWithEllipsis(ctx, text, maxWidthPx = POSTCARD_DEDICATION_MAX_WIDTH) {
+  if (typeof text !== "string" || text.length === 0) return "";
+  const measure = (s) =>
+    ctx && typeof ctx.measureText === "function"
+      ? ctx.measureText(s).width
+      : Array.from(s).length * 11;
+  if (measure(text) <= maxWidthPx) return text;
+
+  const cps = Array.from(text);
+  let lo = 0;
+  let hi = cps.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const candidate = `${cps.slice(0, mid).join("").trimEnd()}…`;
+    if (measure(candidate) <= maxWidthPx) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo > 0 ? `${cps.slice(0, lo).join("").trimEnd()}…` : "…";
 }
 
 /**
@@ -222,6 +251,20 @@ export function renderPostcardPlate(canvas, snapshot, copyMeta = {}, trailBuffer
     snapshot && Array.isArray(snapshot.bodies) && snapshot.bodies.some((b) => b && !b.isStar && b.solo)
   );
 
+  // Pure engraved rest-state Arm B for print (never hover/drag glow in Postcard export!)
+  const rawSecondArm = snapshot && snapshot.secondArm ? snapshot.secondArm : null;
+  const postcardSecondArm =
+    rawSecondArm && rawSecondArm.enabled === true
+      ? {
+          enabled: true,
+          angleDeg: clampArmBAngleDeg(
+            Number.isFinite(rawSecondArm.angleDeg) ? rawSecondArm.angleDeg : rawSecondArm.thetaDeg
+          ),
+          handleState: 0,
+          snappedDeg: -1
+        }
+      : null;
+
   ctx.save();
   ctx.beginPath();
   ctx.rect(POSTCARD_SKY_RECT.x, POSTCARD_SKY_RECT.y, POSTCARD_SKY_RECT.w, POSTCARD_SKY_RECT.h);
@@ -257,6 +300,9 @@ export function renderPostcardPlate(canvas, snapshot, copyMeta = {}, trailBuffer
     slingOriginWorld: null,
     slingPointerWorld: null,
     slingCancelArmed: false,
+    secondArm: postcardSecondArm,
+    armHandleStateCode: 0,
+    armSnappedDetent: null,
     skipBackdrop: false,
     includeHeroStars: true
   });
@@ -281,7 +327,15 @@ export function renderPostcardPlate(canvas, snapshot, copyMeta = {}, trailBuffer
   // 9. Colophon Band (y in [776, 920), exact baselines 804/824/832/860/884/908)
   const titleText = sanitizePostcardText(copyMeta.title || "Winter Solstice", 60);
   const epigraphText = sanitizePostcardText(copyMeta.epigraph || "", 120);
+  const rawDedication =
+    copyMeta.dedication !== undefined
+      ? copyMeta.dedication
+      : snapshot && typeof snapshot.dedication === "string"
+        ? snapshot.dedication
+        : "";
+  const dedicationText = sanitizeDedication(rawDedication, POSTCARD_DEDICATION_MAX_CODEPOINTS);
   const tuningText = sanitizePostcardText(copyMeta.tuningLine || "", 80);
+  const armLineText = sanitizePostcardText(copyMeta.armLine || "", 80);
   const ratiosText = sanitizePostcardText(copyMeta.ratiosLine || "", 80);
   const dateText = sanitizePostcardText(copyMeta.dateLine || "", 80);
   const sigText = sanitizePostcardText(copyMeta.signature || "Composed in CARILLON", 60).toUpperCase();
@@ -296,8 +350,19 @@ export function renderPostcardPlate(canvas, snapshot, copyMeta = {}, trailBuffer
     ctx.fillText(titleText, 80, POSTCARD_BASELINES.title, POSTCARD_TITLE_MAX_WIDTH);
   }
 
-  // P2 Epigraph — left x=80, baseline 860, max-w 760 (only when non-empty / untouched preset)
-  if (epigraphText) {
+  // P2 Dedication (replaces epigraph when non-empty; binary-search ellipsis at 760px, ZERO squishing!)
+  // or v1.0 Epigraph identically when dedication is empty (TC-11.1.8)
+  if (dedicationText) {
+    ctx.textAlign = "left";
+    ctx.font = `italic 400 20px ${SERIF_FONT_STACK}`;
+    ctx.fillStyle = pp.dedication;
+    const fittedDedication = truncateCanvasTextWithEllipsis(
+      ctx,
+      dedicationText,
+      POSTCARD_DEDICATION_MAX_WIDTH
+    );
+    ctx.fillText(fittedDedication, 80, POSTCARD_BASELINES.epigraph);
+  } else if (epigraphText) {
     ctx.textAlign = "left";
     ctx.font = `italic 400 20px ${SERIF_FONT_STACK}`;
     ctx.fillStyle = pp.epigraph;
@@ -309,29 +374,41 @@ export function renderPostcardPlate(canvas, snapshot, copyMeta = {}, trailBuffer
   ctx.font = `400 20px ${SERIF_FONT_STACK}`;
   ctx.fillStyle = pp.data;
 
-  // Omit ratiosLine if empty or measured width > 520px (UX_SPEC §13.2)
-  let showRatios = false;
-  if (ratiosText) {
-    const measured =
-      typeof ctx.measureText === "function" ? ctx.measureText(ratiosText).width : ratiosText.length * 10;
-    if (measured <= POSTCARD_RATIOS_MAX_WIDTH) {
-      showRatios = true;
+  if (armLineText) {
+    // v1.1 Arm B active: stack Tuning (804) / Arm B (832) / Date (860), omitting ratios (3 lines max)
+    if (tuningText) {
+      ctx.fillText(tuningText, 1520, POSTCARD_BASELINES.tuningWithRatios);
     }
-  }
+    ctx.fillText(armLineText, 1520, POSTCARD_BASELINES.ratios);
+    if (dateText) {
+      ctx.fillText(dateText, 1520, POSTCARD_BASELINES.date);
+    }
+  } else {
+    // Exact v1.0 right-column stacking (TC-11.1.8 zero regression!)
+    // Omit ratiosLine if empty or measured width > 520px (UX_SPEC §13.2)
+    let showRatios = false;
+    if (ratiosText) {
+      const measured =
+        typeof ctx.measureText === "function" ? ctx.measureText(ratiosText).width : ratiosText.length * 10;
+      if (measured <= POSTCARD_RATIOS_MAX_WIDTH) {
+        showRatios = true;
+      }
+    }
 
-  if (tuningText) {
-    const tuningBaseline = showRatios
-      ? POSTCARD_BASELINES.tuningWithRatios
-      : POSTCARD_BASELINES.tuningNoRatios;
-    ctx.fillText(tuningText, 1520, tuningBaseline);
-  }
+    if (tuningText) {
+      const tuningBaseline = showRatios
+        ? POSTCARD_BASELINES.tuningWithRatios
+        : POSTCARD_BASELINES.tuningNoRatios;
+      ctx.fillText(tuningText, 1520, tuningBaseline);
+    }
 
-  if (showRatios) {
-    ctx.fillText(ratiosText, 1520, POSTCARD_BASELINES.ratios);
-  }
+    if (showRatios) {
+      ctx.fillText(ratiosText, 1520, POSTCARD_BASELINES.ratios);
+    }
 
-  if (dateText) {
-    ctx.fillText(dateText, 1520, POSTCARD_BASELINES.date);
+    if (dateText) {
+      ctx.fillText(dateText, 1520, POSTCARD_BASELINES.date);
+    }
   }
 
   // Colophon 1px hairline rule at row 884 (x [80, 1520))

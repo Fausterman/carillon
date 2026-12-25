@@ -15,6 +15,7 @@
  * Named exports only.
  */
 
+import { ARM_B_GAIN } from "../engine/constants.js";
 import { SCALE_ID_SET } from "./dsp/scales.js";
 import {
   VOICE_ID_SET,
@@ -27,6 +28,7 @@ import { generateReverbIR, DEFAULT_RT60_SEC } from "./dsp/reverb_ir.js";
 import { LIMITER_CEILING, createSoftClipCurve } from "./dsp/limiter.js";
 import { renderOfflineWav as renderOfflineWavDsp } from "./dsp/offline_wav.js";
 
+export { ARM_B_GAIN };
 export const MAX_ACTIVE_VOICES = 16;
 export const MAX_CHIMES_PER_FRAME = 4;
 export const STEAL_FADE_SEC = 0.010;
@@ -557,8 +559,11 @@ export function createAudioEngine(options = {}) {
     }
 
     const bodyKey = typeof event.bodyId === "string" ? event.bodyId : "";
+    const isArmB = event.arm === "secondary" || event.armId === "B";
     if (bodyKey) {
-      const prevTime = lastBodyChimeTime.get(bodyKey);
+      // RT11-A1: Key 5 ms chime dedup on (bodyId, arm) so fast Arm A -> Arm B crossings both sound.
+      const dedupKey = `${bodyKey}|${isArmB ? "B" : "A"}`;
+      const prevTime = lastBodyChimeTime.get(dedupKey);
       if (prevTime !== undefined && Math.abs(now - prevTime) < 0.005) {
         return false;
       }
@@ -567,14 +572,18 @@ export function createAudioEngine(options = {}) {
           if (now - ts > 10) lastBodyChimeTime.delete(k);
         }
       }
-      lastBodyChimeTime.set(bodyKey, now);
+      lastBodyChimeTime.set(dedupKey, now);
     }
+
+    // D-V11-8 / RT-M5: Apply -2 dB Arm B attenuation strictly once on live MeridianEvents.
+    const rawIntensity = Number.isFinite(event.intensity) ? event.intensity : 0.8;
+    const effectiveIntensity = isArmB ? rawIntensity * ARM_B_GAIN : rawIntensity;
 
     const played = playOneVoice(
       event.voice,
       event.freqHz,
       event.pan,
-      event.intensity,
+      effectiveIntensity,
       event.subFrameOffsetSec
     );
     if (played) {

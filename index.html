@@ -21,6 +21,19 @@
       aria-roledescription="sky"
       aria-label="The sky. Drag across it to launch a world, or select a world to adjust it."
     ></canvas>
+    <div
+      id="arm-handle"
+      class="arm-handle"
+      role="slider"
+      tabindex="0"
+      aria-label="Second line angle"
+      aria-valuemin="15"
+      aria-valuemax="345"
+      aria-valuenow="180"
+      aria-valuetext="180 degrees clockwise from the top"
+      aria-keyshortcuts="[ ]"
+      hidden
+    ></div>
     <div id="edge-chevrons" class="edge-chevrons" aria-hidden="true"></div>
     <div id="sling-badge" class="sling-badge" aria-hidden="true" hidden></div>
     <div id="whisper-slot" class="whisper-slot" hidden></div>
@@ -49,6 +62,7 @@
   <div id="dialog-layer" class="dialog-layer"></div>
 
   <div id="drop-overlay" class="drop-overlay" aria-hidden="true" hidden></div>
+  <div id="card-veil-layer" class="card-veil-layer" hidden></div>
 
   <div id="toast-region" class="toast-region" role="region" aria-label="Messages"></div>
   <div id="live-region" class="sr-only" aria-live="polite" aria-atomic="true"></div>

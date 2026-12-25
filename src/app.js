@@ -1,7 +1,7 @@
 /**
- * CARILLON v1.0 — Composition Root
+ * CARILLON v1.1 — Composition Root
  * Wires src/engine/engine.js, src/render/renderer.js, src/audio/audio_engine.js,
- * and src/ui/* cleanly to TECH_PLAN_CARILLON.md §2 contracts.
+ * src/audio/dsp/sky_export.js, and src/ui/* cleanly to TECH_PLAN_CARILLON_V1_1 & DECLO_RULINGS_V1_1.
  * Zero innerHTML, zero external network calls, named exports only.
  */
 
@@ -11,14 +11,23 @@ import {
   MAX_BLUEPRINT_BYTES,
   SLING_VELOCITY_GAIN,
   MASS_MIN,
-  MASS_MAX
+  MASS_MAX,
+  SECOND_ARM_MIN_DEG,
+  SECOND_ARM_MAX_DEG,
+  SECOND_ARM_DEFAULT_DEG,
+  ARM_DETENT_ANGLES_DEG,
+  clampArmBAngleDeg,
+  snapArmAngle
 } from "./engine/engine.js";
 import { createRenderer } from "./render/renderer.js";
 import { createAudioEngine } from "./audio/audio_engine.js";
+import { exportSkyWav } from "./audio/dsp/sky_export.js";
 import {
   STRINGS,
+  getCopy,
   formatCopy,
   formatWorldCount,
+  formatSkyTitle,
   formatPostcardCopyMeta
 } from "./ui/copy.js";
 import { initTelemetry, recordEvent } from "./ui/telemetry.js";
@@ -33,7 +42,7 @@ import {
 import { createDialogsController } from "./ui/dialogs.js";
 import { createTooltipManager, createChromeController } from "./ui/chrome.js";
 import { createInspectorController } from "./ui/inspector.js";
-import { createInputController } from "./ui/input.js";
+import { createInputController, parseCardParam, slugifyTitle } from "./ui/input.js";
 
 const PRESET_ORDER = Object.freeze([
   "winter_solstice",
@@ -42,6 +51,9 @@ const PRESET_ORDER = Object.freeze([
   "binary_hearth",
   "open_sky"
 ]);
+
+const ARM_DETENT_SET = new Set(ARM_DETENT_ANGLES_DEG);
+const WAV_BLOB_REVOKE_MS = 20000; // D-V11-13 / RT11-SAF1: Safari-safe >= 15,000 ms handoff
 
 export function bootCarillon() {
   if (typeof window === "undefined" || typeof document === "undefined") return null;
@@ -69,6 +81,17 @@ export function bootCarillon() {
   let undoSlot = null;
   let lastWrittenHash = "";
   let compactSheetHeight = 0;
+
+  // v1.1 Gift & Export runtime state
+  let lastArmAngleDeg = SECOND_ARM_DEFAULT_DEG;
+  let armHandleVisual = { state: "rest", focusVisible: false, snappedDetent: null, dragging: false };
+  let armGlide = null; // { fromDeg, toDeg, startMs, durationMs }
+  let armAnnounceTimer = null;
+  let shareCardMode = false;
+  let isExportingWav = false;
+  let wavProgress01 = 0;
+  let cardVeilOpen = parseCardParam(window.location.search || "");
+  const pendingBlobRevocations = new Map();
 
   let slingVisual = {
     active: false,
@@ -129,6 +152,10 @@ export function bootCarillon() {
       if (initialHashResult.value.theme === "daylight" || initialHashResult.value.theme === "midnight") {
         theme = initialHashResult.value.theme;
       }
+      const arm = engine.getSecondArm();
+      if (arm && arm.enabled) {
+        lastArmAngleDeg = arm.angleDeg;
+      }
       recordEvent("blueprint_imported", { status: "ok", reason: "ok" });
     } else {
       engine.loadPreset("winter_solstice");
@@ -155,6 +182,7 @@ export function bootCarillon() {
 
   // ── 3. DOM Elements ───────────────────────────────────────────────────────
   const canvas = document.getElementById("sky");
+  const armHandleEl = document.getElementById("arm-handle");
   const topBar = document.getElementById("top-bar");
   const dockBar = document.getElementById("dock-bar");
   const restoreWrap = document.getElementById("restore-wrap");
@@ -169,6 +197,7 @@ export function bootCarillon() {
   const dialogScrim = document.getElementById("dialog-scrim");
   const dialogLayer = document.getElementById("dialog-layer");
   const dropOverlay = document.getElementById("drop-overlay");
+  const cardVeilLayer = document.getElementById("card-veil-layer");
   const toastRegion = document.getElementById("toast-region");
   const liveRegion = document.getElementById("live-region");
   const fileInput = document.getElementById("sky-file-input");
@@ -179,6 +208,8 @@ export function bootCarillon() {
   // ── 4. Initialize Renderer (WebGL2 with Canvas 2D Fallback) ───────────────
   let shownCanvasFallbackToast = false;
   let dialogs = null;
+  let chrome = null;
+  let input = null;
 
   function notifyCanvasFallback() {
     applyRendererAttribute("canvas2d", document);
@@ -224,12 +255,28 @@ export function bootCarillon() {
     sheetScrim,
     sheetLayer,
     dropOverlay,
+    cardVeilLayer,
+    tooltip,
     isWide,
     isReducedMotion,
-    onAnnounce: (msg) => chrome.announce(msg),
+    onAnnounce: (msg) => {
+      if (chrome) chrome.announce(msg);
+    },
     onPostcardExported: (ev) => recordEvent("postcard_exported", ev),
-    onFileDropped: (file) => handleSkyFileImport(file)
+    onFileDropped: (file) => handleSkyFileImport(file),
+    onSharePanelToggle: (isOpen) => {
+      if (chrome) chrome.setShareExpanded(isOpen);
+      syncAllUi();
+    }
   });
+
+  function isSkyAudiblySilent(snapshot) {
+    if (!snapshot || !Array.isArray(snapshot.bodies)) return true;
+    const nonStars = snapshot.bodies.filter((b) => !b.isStar);
+    if (nonStars.length === 0) return true;
+    const anySolo = nonStars.some((b) => b.solo);
+    return !nonStars.some((b) => !b.muted && (!anySolo || b.solo));
+  }
 
   // Recenter sky cleanly for Wide Inspector or Compact Bottom Sheet (UX_SPEC §5.2–5.3)
   function updateSkyFraming(instant = false) {
@@ -244,8 +291,6 @@ export function bootCarillon() {
         renderer.setSkyOffset(targetCx, h * 0.5, null, dur);
       } else {
         const topBottom = chrome.getCompactTopBottom();
-        // Use layout height (offsetHeight/scrollHeight) rather than transformed getBoundingClientRect().top
-        // so sky recenters cleanly into the visible gap even while the sheet slides up from translateY(100%).
         const rawSheetH = inspector.getLayoutHeight() || 600;
         const clampedSheetH = Math.min(rawSheetH, Math.max(240, h - (topBottom + 16)));
         const sheetTop = Math.max(topBottom + 88, h - clampedSheetH);
@@ -270,7 +315,7 @@ export function bootCarillon() {
     renderer.setSkyOffset(null, null, null, dur);
   }
 
-  function unlockAudioFromGesture() {
+  function unlockAudioFromGesture({ announceSoundOn = true } = {}) {
     if (audio.getState() !== "locked") return audio.getState();
     const nextState = audio.unlockFromGesture();
     if (nextState === "running") {
@@ -278,7 +323,9 @@ export function bootCarillon() {
         state: "running",
         sample_rate: audio.getSampleRate()
       });
-      chrome.announce(STRINGS["live.sound_on"]);
+      if (announceSoundOn && chrome) {
+        chrome.announce(STRINGS["live.sound_on"]);
+      }
     }
     syncAllUi();
     return nextState;
@@ -289,6 +336,7 @@ export function bootCarillon() {
   }
 
   function syncAllUi() {
+    if (!chrome) return;
     const snap = engine.getSnapshot();
     const anySolo = hasAnySolo(snap);
     chrome.syncState({
@@ -309,31 +357,133 @@ export function bootCarillon() {
       contemplating,
       inspectorOpen: inspector.isOpen(),
       slingActive: slingVisual.active,
-      modalOpen: dialogs.isAnyModalOpen()
+      armDragging: armHandleVisual.dragging,
+      modalOpen: dialogs.isAnyModalOpen(),
+      cardVeilOpen,
+      secondArm: snap.secondArm
     });
     inspector.update(snap, theme);
+    dialogs.updateShareWavState({
+      recording: isExportingWav,
+      progress01: wavProgress01,
+      silent: isSkyAudiblySilent(snap)
+    });
+  }
+
+  // ── Second Line (Arm B) Controls & Announcements (UX_SPEC_V1_1 §4) ────────
+  function announceArmAngle(angleDeg, { immediate = false, detent = null, atLimit = false } = {}) {
+    const rounded = Math.round(clampArmBAngleDeg(angleDeg));
+    const isDetent = detent !== null ? true : ARM_DETENT_SET.has(rounded);
+    const isLimit = atLimit || rounded === SECOND_ARM_MIN_DEG || rounded === SECOND_ARM_MAX_DEG;
+    const msg = isDetent
+      ? formatCopy("arm.live.detent", { degrees: rounded })
+      : isLimit
+        ? formatCopy("arm.live.limit", { degrees: rounded })
+        : formatCopy("arm.live.angle", { degrees: rounded });
+
+    if (armAnnounceTimer !== null) {
+      clearTimeout(armAnnounceTimer);
+      armAnnounceTimer = null;
+    }
+    if (immediate) {
+      chrome.announce(msg);
+    } else {
+      armAnnounceTimer = setTimeout(() => {
+        armAnnounceTimer = null;
+        chrome.announce(msg);
+      }, 500);
+    }
+  }
+
+  function toggleSecondArm() {
+    if (input) input.cancelActiveArmDrag();
+    armGlide = null;
+    const current = engine.getSecondArm();
+    if (current.enabled) {
+      lastArmAngleDeg = clampArmBAngleDeg(current.angleDeg);
+      engine.setSecondArm({ enabled: false });
+      armHandleVisual.snappedDetent = null;
+      recordEvent("second_arm_toggled", { enabled: false, angle_deg: Math.round(lastArmAngleDeg) });
+      chrome.announce(getCopy("arm.live.off"));
+    } else {
+      const targetDeg = clampArmBAngleDeg(lastArmAngleDeg);
+      engine.setSecondArm({ enabled: true, angleDeg: targetDeg });
+      armHandleVisual.snappedDetent = snapArmAngle(targetDeg, null).snappedDetent;
+      recordEvent("second_arm_toggled", { enabled: true, angle_deg: Math.round(targetDeg) });
+      chrome.announce(formatCopy("arm.live.on", { degrees: Math.round(targetDeg) }));
+    }
+    syncAllUi();
+  }
+
+  function selectArmStop(targetDeg) {
+    if (input) input.cancelActiveArmDrag();
+    const clamped = clampArmBAngleDeg(targetDeg);
+    lastArmAngleDeg = clamped;
+    const cur = engine.getSecondArm();
+    if (!cur.enabled) {
+      engine.setSecondArm({ enabled: true, angleDeg: clamped });
+      armGlide = null;
+    } else if (reducedMotion || Math.abs(cur.angleDeg - clamped) < 0.5) {
+      armGlide = null;
+      engine.setSecondArm({ enabled: true, angleDeg: clamped });
+    } else {
+      armGlide = {
+        fromDeg: cur.angleDeg,
+        toDeg: clamped,
+        startMs: performance.now(),
+        durationMs: 360
+      };
+    }
+    armHandleVisual.snappedDetent = ARM_DETENT_SET.has(Math.round(clamped)) ? Math.round(clamped) : null;
+    recordEvent("second_arm_moved", { angle_deg: Math.round(clamped), source: "preset" });
+    announceArmAngle(clamped, { immediate: true, detent: armHandleVisual.snappedDetent });
+    syncAllUi();
+  }
+
+  function stepArmAngle({ delta = 0, absolute = null }) {
+    if (input) input.cancelActiveArmDrag();
+    const cur = engine.getSecondArm();
+    if (!cur.enabled) return false;
+    armGlide = null;
+    const rawTarget = absolute !== null ? absolute : cur.angleDeg + delta;
+    const nextDeg = Math.round(clampArmBAngleDeg(rawTarget));
+    const atLimit = rawTarget <= SECOND_ARM_MIN_DEG || rawTarget >= SECOND_ARM_MAX_DEG;
+    lastArmAngleDeg = nextDeg;
+    engine.setSecondArm({ enabled: true, angleDeg: nextDeg });
+    armHandleVisual.snappedDetent = ARM_DETENT_SET.has(nextDeg) ? nextDeg : null;
+    recordEvent("second_arm_moved", { angle_deg: nextDeg, source: "key" });
+    announceArmAngle(nextDeg, { immediate: false, detent: armHandleVisual.snappedDetent, atLimit });
+    syncAllUi();
+    return true;
   }
 
   function performUndo() {
     if (!undoSlot) return;
+    if (input) input.cancelActiveArmDrag();
     const saved = undoSlot;
     undoSlot = null;
+    armGlide = null;
     const res = engine.restoreUndoSnapshot(saved);
     if (!res.ok) return;
     renderer.clearTrails();
     selectedBodyId = null;
     inspector.close(false);
     audio.setScale(res.snapshot.scaleId);
+    if (res.snapshot.secondArm && res.snapshot.secondArm.enabled) {
+      lastArmAngleDeg = res.snapshot.secondArm.angleDeg;
+    }
     chrome.announce(STRINGS["live.sky_restored"]);
     syncAllUi();
   }
 
   function loadPresetWithUndo(presetId) {
+    if (input) input.cancelActiveArmDrag();
     const before = engine.getSnapshot();
     const wasDirty = before.dirty;
     if (wasDirty) {
       undoSlot = engine.captureUndoSnapshot();
     }
+    armGlide = null;
     const res = engine.loadPreset(presetId);
     if (!res.ok) return;
 
@@ -370,12 +520,14 @@ export function bootCarillon() {
   }
 
   function resetCurrentSky() {
+    if (input) input.cancelActiveArmDrag();
     const before = engine.getSnapshot();
     const targetPreset = before.presetId || "winter_solstice";
     const wasDirty = before.dirty;
     if (wasDirty) {
       undoSlot = engine.captureUndoSnapshot();
     }
+    armGlide = null;
     const res = engine.loadPreset(targetPreset);
     if (!res.ok) return;
 
@@ -554,6 +706,7 @@ export function bootCarillon() {
     const next = Boolean(active);
     if (contemplating === next) return;
     if (next) {
+      if (input) input.cancelActiveArmDrag();
       inspector.close(false);
       selectedBodyId = null;
       dialogs.closeTopModal();
@@ -567,6 +720,7 @@ export function bootCarillon() {
   }
 
   function openPostcardModal(invoker) {
+    if (input) input.cancelActiveArmDrag();
     const snap = engine.getSnapshot();
     const copyMeta = formatPostcardCopyMeta(snap, theme, new Date());
     dialogs.openPostcardPreview({
@@ -578,22 +732,49 @@ export function bootCarillon() {
     syncAllUi();
   }
 
-  async function shareCurrentSky(anchorEl) {
+  // ── Share Panel & Copy Link (UX_SPEC_V1_1 §5, D-V11-1, D-V11-6) ───────────
+  function buildShareUrlForCurrentSky(cardMode) {
     const encoded = engine.encodeBlueprint({ theme });
     if (!encoded.ok) {
-      dialogs.showToast({ text: STRINGS["error.link_invalid"], variant: "error" });
-      return;
+      return { ok: false, reason: encoded.reason || "invalid_blueprint" };
     }
     const newHash = `#sky=${encoded.payload}`;
-    const baseHref = window.location.href.split("#")[0];
-    const shareUrl = `${baseHref}${newHash}`;
-
-    // RT-S4 anti-loop: use history.replaceState & remember lastWrittenHash
-    lastWrittenHash = newHash;
+    let shareUrl = "";
     try {
-      window.history.replaceState(null, "", newHash);
+      const urlObj = new URL(window.location.href);
+      urlObj.hash = "";
+      if (cardMode) {
+        urlObj.searchParams.set("card", "1");
+      } else {
+        urlObj.searchParams.delete("card");
+      }
+      shareUrl = `${urlObj.href}${newHash}`;
     } catch {
-      // ignore
+      const baseNoHash = window.location.href.split("#")[0];
+      const baseNoQuery = baseNoHash.split("?")[0];
+      shareUrl = cardMode ? `${baseNoQuery}?card=1${newHash}` : `${baseNoQuery}${newHash}`;
+    }
+
+    // RT-S4 anti-loop: keep active page's query untouched while syncing hash on plain copy
+    if (!cardMode) {
+      lastWrittenHash = newHash;
+      try {
+        window.history.replaceState(null, "", newHash);
+      } catch {
+        // ignore
+      }
+    }
+    return { ok: true, url: shareUrl, hash: newHash };
+  }
+
+  async function copyShareLink({ cardMode, dedication }) {
+    if (typeof dedication === "string") {
+      engine.setDedication(dedication);
+    }
+    const built = buildShareUrlForCurrentSky(Boolean(cardMode));
+    if (!built.ok) {
+      dialogs.showToast({ text: STRINGS["error.link_invalid"], variant: "error" });
+      return null;
     }
 
     let copied = false;
@@ -604,26 +785,150 @@ export function bootCarillon() {
       typeof navigator.clipboard.writeText === "function"
     ) {
       try {
-        await navigator.clipboard.writeText(shareUrl);
+        await navigator.clipboard.writeText(built.url);
         copied = true;
       } catch {
         copied = false;
       }
     }
+    return { copied, url: built.url };
+  }
 
-    if (copied) {
-      dialogs.showToast({ text: STRINGS["toast.share_copied"], variant: "info", durationMs: 4000 });
-    } else {
-      dialogs.openShareFallback({ url: shareUrl, anchorEl, invoker: anchorEl });
-      syncAllUi();
+  // ── 1-Tap 16s Stereo WAV Export (UX_SPEC_V1_1 §5.4, D-V11-7, D-V11-13, D-V11-14) ─
+  async function handleSaveAudio() {
+    if (isExportingWav) return false; // Strict re-entrancy lock (HW-01/02, MC-11-16(g))
+    isExportingWav = true;
+    wavProgress01 = 0;
+
+    const snap = engine.getSnapshot();
+    const skyTitle = formatSkyTitle(snap);
+    const slug = slugifyTitle(skyTitle); // Strictly sky title, NEVER dedication (RT11-UXS1)
+    const filename = formatCopy("wav.filename", { slug });
+    const silentAtStart = isSkyAudiblySilent(snap);
+
+    dialogs.updateShareWavState({ recording: true, progress01: 0, silent: silentAtStart });
+    chrome.announce(getCopy("wav.live.start"));
+
+    let lastAnnouncedBucket = 0;
+    try {
+      // Paint Recording state at least 1 rAF before starting synthesis (TC-11.4.9)
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+
+      const res = await exportSkyWav(snap, {
+        onProgress: (frac) => {
+          wavProgress01 = Math.max(0, Math.min(1, Number(frac) || 0));
+          dialogs.updateShareWavState({ recording: true, progress01: wavProgress01, silent: silentAtStart });
+          const pct = Math.round(wavProgress01 * 100);
+          const bucket = Math.floor(pct / 25) * 25;
+          if (bucket >= 25 && bucket < 100 && bucket > lastAnnouncedBucket) {
+            lastAnnouncedBucket = bucket;
+            chrome.announce(formatCopy("wav.progress.aria", { percent: bucket }));
+          }
+        }
+      });
+
+      if (!res || !res.ok || !(res.bytes instanceof Uint8Array)) {
+        throw new Error(res && res.reason ? res.reason : "wav_export_failed");
+      }
+
+      const blob = new Blob([res.bytes], { type: "audio/wav" });
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = filename;
+      link.rel = "noopener";
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+
+      // Safari-safe 20s revoke handoff (D-V11-13 / RT11-SAF1) + pagehide cleanup
+      const revokeTimer = setTimeout(() => {
+        pendingBlobRevocations.delete(blobUrl);
+        try {
+          URL.revokeObjectURL(blobUrl);
+        } catch {
+          // ignore
+        }
+      }, WAV_BLOB_REVOKE_MS);
+      pendingBlobRevocations.set(blobUrl, revokeTimer);
+
+      const stats = res.stats || {};
+      const isSilent = Boolean(stats.silent || (stats.eventCount || 0) === 0);
+      recordEvent("wav_exported", {
+        duration_sec: stats.durationSec || 16,
+        frames: stats.frames || 0,
+        event_count: stats.eventCount || 0,
+        silent: isSilent,
+        arm_b_enabled: Boolean(snap.secondArm && snap.secondArm.enabled)
+      });
+
+      if (isSilent) {
+        // D-V11-14 / V11-SF-07: show silent toast and suppress wav.live.done (no double SR speech!)
+        dialogs.showToast({
+          text: getCopy("wav.toast.saved_silent"),
+          variant: "info",
+          durationMs: 6000
+        });
+      } else {
+        dialogs.showToast({
+          text: getCopy("wav.toast.saved"),
+          variant: "info",
+          durationMs: 4000
+        });
+        chrome.announce(getCopy("wav.live.done"));
+      }
+      return true;
+    } catch {
+      dialogs.showToast({
+        text: getCopy("wav.error"),
+        variant: "error",
+        durationMs: 8000
+      });
+      return false;
+    } finally {
+      isExportingWav = false;
+      wavProgress01 = 0;
+      dialogs.updateShareWavState({
+        recording: false,
+        progress01: 0,
+        silent: isSkyAudiblySilent(engine.getSnapshot())
+      });
     }
+  }
+
+  function openSharePanelForCurrentSky(anchorEl) {
+    if (input) input.cancelActiveArmDrag();
+    chrome.closePopover(false);
+    const snap = engine.getSnapshot();
+    dialogs.openSharePanel({
+      anchorEl,
+      invoker: anchorEl,
+      dedication: engine.getDedication(),
+      cardMode: shareCardMode,
+      isRecording: isExportingWav,
+      recordProgress: wavProgress01,
+      isSkySilent: isSkyAudiblySilent(snap),
+      onDedicationChange: (meta) => {
+        const res = engine.setDedication(meta.value);
+        // Privacy rule (RT11-UXS1 / TC-11.3.14): log length/flags ONLY — NEVER text!
+        recordEvent("dedication_set", {
+          length: Array.from(res.dedication).length,
+          truncated: Boolean(meta.truncated || res.truncated),
+          cleaned: Boolean(meta.removedChars || res.removedChars)
+        });
+      },
+      onCardModeChange: (nextCardMode) => {
+        shareCardMode = Boolean(nextCardMode);
+      },
+      onCopyLink: (opts) => copyShareLink(opts),
+      onSaveAudio: () => handleSaveAudio()
+    });
   }
 
   async function handleSkyFileImport(file) {
     if (!file) return;
     if (file.size > MAX_BLUEPRINT_BYTES) {
       recordEvent("blueprint_imported", { status: "rejected", reason: "oversized" });
-      // C2-NEW-04: oversized maps to error.sky_file_invalid (reserve error.sky_too_big strictly for too_many_bodies)
       dialogs.showToast({ text: STRINGS["error.sky_file_invalid"], variant: "error" });
       return;
     }
@@ -652,6 +957,8 @@ export function bootCarillon() {
     const before = engine.getSnapshot();
     const wasDirty = before.dirty;
     const savedUndo = wasDirty ? engine.captureUndoSnapshot() : null;
+    if (input) input.cancelActiveArmDrag();
+    armGlide = null;
     const applied = engine.applyBlueprint(decoded.value);
     if (!applied.ok) {
       const reason = applied.reason || "invalid_root";
@@ -664,6 +971,9 @@ export function bootCarillon() {
     }
 
     if (wasDirty) undoSlot = savedUndo;
+    if (applied.snapshot.secondArm && applied.snapshot.secondArm.enabled) {
+      lastArmAngleDeg = applied.snapshot.secondArm.angleDeg;
+    }
     renderer.clearTrails();
     selectedBodyId = null;
     inspector.close(false);
@@ -739,11 +1049,9 @@ export function bootCarillon() {
         return;
       }
       const rRef = Math.hypot(refBody.x, refBody.y);
-      // D-10b outward frequency ratio: r_target = r_ref * (q / p)^(2/3)
       highlightRingRadius = rRef * Math.pow(ratio.q / ratio.p, 2 / 3);
     },
     onSoloToggle: (id, solo) => {
-      // C2-NEW-03: exclusive single-world Solo
       if (solo) {
         engine.clearAllSolo();
       }
@@ -792,12 +1100,13 @@ export function bootCarillon() {
   });
 
   // ── Chrome Controller ─────────────────────────────────────────────────────
-  const chrome = createChromeController({
+  chrome = createChromeController({
     topBar,
     dockBar,
     restoreWrap,
     whisperSlot,
     edgeChevronsEl,
+    armHandleEl,
     popoverLayer,
     sheetScrim,
     sheetLayer,
@@ -807,13 +1116,18 @@ export function bootCarillon() {
     isReducedMotion,
     maxBodies: MAX_BODIES,
     actions: {
-      onControlActivated: () => unlockAudioFromGesture(),
+      onControlActivated: () => {
+        if (input) input.cancelActiveArmDrag();
+        unlockAudioFromGesture();
+      },
       onTogglePlay: togglePlay,
       onToggleReverse: toggleReverse,
       onSetSpeed: setSpeed,
       onSetPhysicsMode: setPhysicsMode,
       onSetTheme: setTheme,
       onSetScale: setScale,
+      onToggleSecondArm: toggleSecondArm,
+      onSelectArmStop: selectArmStop,
       onToggleSound: toggleSound,
       onSetVolume: setVolume,
       onQuickAddWorld: quickAddWorld,
@@ -828,7 +1142,7 @@ export function bootCarillon() {
       onResetSky: resetCurrentSky,
       onLoadPreset: loadPresetWithUndo,
       onSavePostcard: openPostcardModal,
-      onShareSky: shareCurrentSky,
+      onShareSky: openSharePanelForCurrentSky,
       onSetContemplation: setContemplation,
       onRequestFileImport: () => fileInput.click(),
       onClearSolo: () => {
@@ -839,33 +1153,45 @@ export function bootCarillon() {
       onCompactSheetToggle: (isOpen, height) => {
         compactSheetHeight = isOpen ? height : 0;
         updateSkyFraming(false);
+      },
+      onArmHandleHidden: () => {
+        if (input) input.cancelActiveArmDrag();
+      },
+      onModalSheetOpened: () => {
+        if (input) input.cancelActiveArmDrag();
+        dialogs.dismissNonActionInfoToast();
       }
     }
   });
 
   function selectWorldAndOpenInspector(bodyId, viaKeyboard = false) {
+    if (input) input.cancelActiveArmDrag();
     const snap = engine.getSnapshot();
     const body = snap.bodies.find((b) => b.id === bodyId && !b.isStar);
     if (!body) return false;
     selectedBodyId = body.id;
     chrome.closePopover(false);
     chrome.closeSheet(false);
+    dialogs.closeSharePanel(false);
     inspector.openForBody(body, snap, theme, viaKeyboard);
     requestAnimationFrame(() => updateSkyFraming(false));
     syncAllUi();
     return true;
   }
 
-  // ── Input Controller (Pointer Machine & Keyboard Shortcuts) ───────────────
-  const input = createInputController({
+  // ── Input Controller (Pointer Machine, Arm B Handle & Keyboard Shortcuts) ─
+  input = createInputController({
     canvas,
     slingBadgeEl,
+    armHandleEl,
+    tooltip,
     slingVelocityGain: SLING_VELOCITY_GAIN,
     maxBodies: MAX_BODIES,
     getSnapshot: () => engine.getSnapshot(),
     getRenderer: () => renderer,
     getAudioState: () => audio.getState(),
     isContemplating: () => contemplating,
+    isCardVeilOpen: () => cardVeilOpen,
     onUnlockAudio: () => unlockAudioFromGesture(),
     onSelectWorld: (id, viaKb) => selectWorldAndOpenInspector(id, viaKb),
     onClearSelection: () => {
@@ -875,6 +1201,7 @@ export function bootCarillon() {
         selectedBodyId = null;
       }
       chrome.closePopover(false);
+      dialogs.closeSharePanel(false);
     },
     onHoverWorld: (id) => {
       hoveredBodyId = id;
@@ -895,9 +1222,38 @@ export function bootCarillon() {
       slingVisual = nextVis;
       syncAllUi();
     },
+    onArmHandleStateChange: (nextArmVis) => {
+      armHandleVisual = nextArmVis;
+      syncAllUi();
+    },
+    onArmDragMove: ({ angleDeg, snappedDetent }) => {
+      armGlide = null;
+      lastArmAngleDeg = angleDeg;
+      armHandleVisual.snappedDetent = snappedDetent;
+      engine.setSecondArm({ enabled: true, angleDeg });
+      syncAllUi();
+    },
+    onArmDragCommit: ({ angleDeg, snappedDetent, atLimit }) => {
+      armGlide = null;
+      lastArmAngleDeg = angleDeg;
+      armHandleVisual.snappedDetent = snappedDetent;
+      engine.setSecondArm({ enabled: true, angleDeg });
+      recordEvent("second_arm_moved", { angle_deg: Math.round(angleDeg), source: "drag" });
+      announceArmAngle(angleDeg, { immediate: true, detent: snappedDetent, atLimit });
+      syncAllUi();
+    },
+    onArmDragCancel: (startDeg) => {
+      armGlide = null;
+      lastArmAngleDeg = startDeg;
+      engine.setSecondArm({ enabled: true, angleDeg: startDeg });
+      syncAllUi();
+    },
+    onArmKeyStep: (stepSpec) => {
+      stepArmAngle(stepSpec);
+    },
     onShortcut: (action, payload) => {
       if (action === "escape") {
-        // Peel strictly 1 layer: sling (already checked) -> tooltip -> popover/sheet/dialog -> inspector -> contemplation
+        // Peel strictly 1 layer: arm drag & sling (already checked) -> tooltip -> modal/share -> popover/sheet -> inspector -> contemplation
         if (tooltip.hide()) return true;
         if (dialogs.closeTopModal()) {
           syncAllUi();
@@ -910,6 +1266,12 @@ export function bootCarillon() {
           return true;
         }
         return false;
+      }
+
+      if (action === "step_second_arm") {
+        const cur = engine.getSecondArm();
+        if (!cur.enabled) return false; // Ignore [ / ] when Second Line is off (UX_SPEC_V1_1 §4.1)
+        return stepArmAngle({ delta: payload });
       }
 
       if (action === "cycle_world") {
@@ -963,12 +1325,14 @@ export function bootCarillon() {
         quickAddWorld();
       } else if (action === "toggle_reverse") {
         toggleReverse();
+      } else if (action === "toggle_second_arm") {
+        toggleSecondArm();
       }
       return true;
     }
   });
 
-  // ── 7. Hashchange, Resize, DPR, Visibility & Reduced-Motion Listeners ─────
+  // ── 7. Hashchange, Resize, DPR, Visibility, Pagehide & Reduced-Motion ─────
   window.addEventListener("hashchange", () => {
     const h = window.location.hash || "";
     if (h === lastWrittenHash) return; // RT-S4 anti-loop
@@ -986,6 +1350,8 @@ export function bootCarillon() {
     const before = engine.getSnapshot();
     const wasDirty = before.dirty;
     const savedUndo = wasDirty ? engine.captureUndoSnapshot() : null;
+    if (input) input.cancelActiveArmDrag();
+    armGlide = null;
     const applied = engine.applyBlueprint(parsed.value);
     if (!applied.ok) {
       stripLocationHash();
@@ -998,6 +1364,9 @@ export function bootCarillon() {
       return;
     }
     if (wasDirty) undoSlot = savedUndo;
+    if (applied.snapshot.secondArm && applied.snapshot.secondArm.enabled) {
+      lastArmAngleDeg = applied.snapshot.secondArm.angleDeg;
+    }
     renderer.clearTrails();
     selectedBodyId = null;
     inspector.close(false);
@@ -1032,8 +1401,6 @@ export function bootCarillon() {
     reducedMotion = nextReduced;
     engine.setReducedMotion(reducedMotion);
     renderer.setReducedMotion(reducedMotion);
-    // Note UX_SPEC §10: changing OS setting mid-session applies at once,
-    // except speed is NOT forced back (user may have chosen it).
     syncAllUi();
   }, window);
 
@@ -1046,7 +1413,64 @@ export function bootCarillon() {
     }
   });
 
-  // ── 8. Boot Notices & app_ready Telemetry ─────────────────────────────────
+  window.addEventListener("pagehide", () => {
+    for (const [url, timerId] of pendingBlobRevocations.entries()) {
+      clearTimeout(timerId);
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+    }
+    pendingBlobRevocations.clear();
+  });
+
+  // ── 8. Playable Greeting Card Veil (?card=1) & Boot Notices ───────────────
+  const readySnap = engine.getSnapshot();
+
+  if (cardVeilOpen) {
+    chrome.setCardVeilActive(true);
+    recordEvent("card_opened", {
+      has_dedication: Boolean(readySnap.dedication),
+      theme
+    });
+    dialogs.openCardVeil({
+      skyTitle: formatSkyTitle(readySnap),
+      dedication: readySnap.dedication,
+      onListen: () => {
+        // Synchronous inside click/tap gesture — ZERO await/setTimeout before audio unlock (TC-11.3.7 / MC-11-15(a))
+        unlockAudioFromGesture({ announceSoundOn: false });
+        cardVeilOpen = false;
+        recordEvent("card_dismissed", { action: "listen" });
+        chrome.announce(getCopy("card.live.opened"));
+        chrome.setCardVeilActive(false);
+        syncAllUi();
+        if (canvas) {
+          try {
+            canvas.focus({ preventScroll: true });
+          } catch {
+            // ignore
+          }
+        }
+      },
+      onDismissSilent: (action) => {
+        // D-V11-6 / MC-11-15(b): Open without sound & Escape NEVER unlock audio
+        cardVeilOpen = false;
+        recordEvent("card_dismissed", { action: action === "escape" ? "escape" : "silent" });
+        chrome.announce(getCopy("card.live.opened_silent"));
+        chrome.setCardVeilActive(false);
+        syncAllUi();
+        if (canvas) {
+          try {
+            canvas.focus({ preventScroll: true });
+          } catch {
+            // ignore
+          }
+        }
+      }
+    });
+  }
+
   syncAllUi();
 
   if (renderer.rendererType === "canvas2d") {
@@ -1063,7 +1487,6 @@ export function bootCarillon() {
     dialogs.showToast(pendingBootToast);
   }
 
-  const readySnap = engine.getSnapshot();
   recordEvent("app_ready", {
     renderer: renderer.rendererType,
     theme,
@@ -1071,7 +1494,7 @@ export function bootCarillon() {
     reduced_motion: reducedMotion
   });
 
-  // ── 9. Lightweight Read-Only QA Handle (Live Verification Only) ───────────
+  // ── 9. Lightweight Read-Only + Mirror QA Handle (Live Verification Only) ──
   window.__CARILLON_QA__ = Object.freeze({
     getSnapshot: () => engine.getSnapshot(),
     getProjection: () => renderer.getProjection(),
@@ -1083,12 +1506,43 @@ export function bootCarillon() {
     get audioState() {
       return audio.getState();
     },
+    getSecondArm: () => engine.getSecondArm(),
+    getDedication: () => engine.getDedication(),
+    isCardVeilOpen: () => cardVeilOpen,
+    getHandleRect: () => {
+      if (!armHandleEl || armHandleEl.hidden) return null;
+      const r = armHandleEl.getBoundingClientRect();
+      return {
+        left: Number(r.left.toFixed(1)),
+        top: Number(r.top.toFixed(1)),
+        right: Number(r.right.toFixed(1)),
+        bottom: Number(r.bottom.toFixed(1)),
+        width: Number(r.width.toFixed(1)),
+        height: Number(r.height.toFixed(1))
+      };
+    },
+    setSecondArmForTest: (spec) => {
+      if (input) input.cancelActiveArmDrag();
+      armGlide = null;
+      const res = engine.setSecondArm(spec);
+      if (res.ok && res.secondArm.enabled) {
+        lastArmAngleDeg = res.secondArm.angleDeg;
+      }
+      syncAllUi();
+      return res;
+    },
+    setDedicationForTest: (raw) => {
+      const res = engine.setDedication(raw);
+      syncAllUi();
+      return res;
+    },
     openInspectorForIndex: (oneBasedIndex) => {
       const snap = engine.getSnapshot();
       const body = snap.bodies.find((b) => !b.isStar && b.index === oneBasedIndex);
       if (!body) return false;
       return selectWorldAndOpenInspector(body.id, false);
-    }
+    },
+    triggerWavExportForTest: () => handleSaveAudio()
   });
 
   // ── 10. Main Animation Loop (Zero Unnecessary Allocations) ────────────────
@@ -1107,7 +1561,9 @@ export function bootCarillon() {
     preview: null,
     slingOriginWorld: null,
     slingPointerWorld: null,
-    slingCancelArmed: false
+    slingCancelArmed: false,
+    armHandleState: "rest",
+    armSnappedDetent: null
   };
 
   function tick(nowMs) {
@@ -1116,19 +1572,29 @@ export function bootCarillon() {
     const dtSec = Math.min(rawDtSec, 0.05);
     elapsedSec = (elapsedSec + dtSec) % 1000.0;
 
+    // Smooth 360ms ease-in-out Arm B glide along [15°, 345°] when stop button clicked
+    if (armGlide) {
+      const u = Math.min(1, Math.max(0, (nowMs - armGlide.startMs) / armGlide.durationMs));
+      const eased = u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2;
+      const nextDeg = armGlide.fromDeg + (armGlide.toDeg - armGlide.fromDeg) * eased;
+      engine.setSecondArm({ enabled: true, angleDeg: u >= 1 ? armGlide.toDeg : nextDeg });
+      if (u >= 1) armGlide = null;
+    }
+
     audio.resetFrameBudget();
     const events = engine.step(dtSec, nowMs);
     const snap = engine.getSnapshot();
     const proj = renderer.getProjection();
     const audioState = audio.getState();
 
-    // Process meridian crossing events
+    // Process meridian crossing events (Arm A "primary" + Arm B "secondary")
     for (let i = 0; i < events.meridianEvents.length; i += 1) {
       const ev = events.meridianEvents[i];
       if (ev.mutedOrDimmed) continue;
       if (Math.hypot(ev.worldX, ev.worldY) > snap.worldExtent) continue;
 
-      renderer.triggerMeridianPulse(ev.worldX, ev.worldY, ev.intensity, ev.bodyId, nowMs);
+      const arm = ev.arm === "secondary" || ev.armId === "B" ? "secondary" : "primary";
+      renderer.triggerMeridianPulse(ev.worldX, ev.worldY, ev.intensity, ev.bodyId, nowMs, arm);
 
       if (audioState === "locked") {
         chrome.pulseWhisperSpeaker(nowMs);
@@ -1137,6 +1603,7 @@ export function bootCarillon() {
         const pan = Math.max(-1, Math.min(1, (sp.x - proj.cx) / Math.max(proj.skyRadius, 1)));
         const played = audio.triggerChime({
           bodyId: ev.bodyId,
+          arm,
           freqHz: ev.freqHz,
           voice: ev.voice,
           pan,
@@ -1146,6 +1613,7 @@ export function bootCarillon() {
         if (played) {
           recordEvent("meridian_chime", {
             body_id: ev.bodyId,
+            arm,
             note: ev.note,
             voice: ev.voice,
             pan: Number(pan.toFixed(3))
@@ -1206,22 +1674,25 @@ export function bootCarillon() {
       paused: snap.paused
     });
 
-    // Render sky frame
+    // Render sky frame (suppress interactive hover/handle highlights while Card Veil is active — SHADER_V1_1 §1.1)
     frameState.snapshot = snap;
     frameState.dtSec = dtSec;
     frameState.elapsedSec = elapsedSec;
     frameState.nowMs = nowMs;
-    frameState.selectedBodyId = selectedBodyId;
-    frameState.hoveredBodyId = hoveredBodyId;
-    frameState.highlightRingRadius = highlightRingRadius;
+    frameState.selectedBodyId = cardVeilOpen ? null : selectedBodyId;
+    frameState.hoveredBodyId = cardVeilOpen ? null : hoveredBodyId;
+    frameState.highlightRingRadius = cardVeilOpen ? null : highlightRingRadius;
     frameState.anySolo = anySolo;
-    frameState.preview = slingVisual.preview;
-    frameState.slingOriginWorld = slingVisual.originWorld;
-    frameState.slingPointerWorld = slingVisual.pointerWorld;
-    frameState.slingCancelArmed = slingVisual.cancelArmed;
+    frameState.preview = cardVeilOpen ? null : slingVisual.preview;
+    frameState.slingOriginWorld = cardVeilOpen ? null : slingVisual.originWorld;
+    frameState.slingPointerWorld = cardVeilOpen ? null : slingVisual.pointerWorld;
+    frameState.slingCancelArmed = cardVeilOpen ? false : slingVisual.cancelArmed;
+    frameState.armHandleState = cardVeilOpen ? "rest" : armHandleVisual.state;
+    frameState.armSnappedDetent = cardVeilOpen ? null : armHandleVisual.snappedDetent;
     renderer.render(frameState);
 
-    // Update off-screen bound world edge chevrons & throttled inspector readouts
+    // Sync transparent DOM Arm B handle, off-screen chevrons & throttled inspector readouts
+    chrome.updateArmHandlePosition(renderer, snap);
     chrome.updateEdgeChevrons(snap, renderer);
     if (inspector.isOpen()) {
       inspector.update(snap, theme);

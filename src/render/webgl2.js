@@ -11,10 +11,12 @@ import {
   DAYLIGHT_PALETTE,
   MIDNIGHT_PALETTE,
   getBodyRadiusCss,
+  getMiniSkyScale,
   getStarRadiusCss,
   getTrailToken
 } from "./palettes.js";
 import { SHADER_SOURCES } from "./shaders.js";
+import { clampArmBAngleDeg, getArmDirection } from "../engine/meridian.js";
 
 const MAX_TRAIL_VERTICES = 160 * 2;
 const TRAIL_STRIDE_FLOATS = 6; // pos(2), normal(2), s(1), side(1)
@@ -169,7 +171,9 @@ export function createWebGL2Renderer(gl) {
           "u_resolution", "u_dpr", "u_centerPx", "u_scalePx", "u_skyRadiusCss",
           "u_time", "u_themeMix", "u_reducedMotion", "u_pointerNdc",
           "u_starCount", "u_starClearWorld", "u_ringRadii",
-          "u_highlightRingRadius", "u_pulses", "u_pulseIsMeridian"
+          "u_highlightRingRadius", "u_pulses", "u_pulseIsMeridian",
+          "u_armBEnabled", "u_armBDir", "u_armBPerp",
+          "u_armBHandleState", "u_armBSnappedDeg", "u_miniScale"
         ])
       },
       corona: {
@@ -376,7 +380,9 @@ export function createWebGL2Renderer(gl) {
       preview,
       slingOriginWorld,
       slingPointerWorld,
-      slingCancelArmed
+      slingCancelArmed,
+      armHandleStateCode,
+      armSnappedDetent
     } = ctx;
 
     const proj = camera.getProjection();
@@ -419,7 +425,17 @@ export function createWebGL2Renderer(gl) {
     const starClearWorld =
       starCount > 0 ? Math.max((maxStarRadiusCss * 2.2) / Math.max(scaleCss, 1e-4), 0.36) : 0.36;
 
-    // Pack pulses into pre-allocated Float32Arrays
+    // Resolve Arm B direction from single-source-of-truth engine helper (MC-11-01(b), TC-11.2.16)
+    const rawSecondArm = snapshot && snapshot.secondArm ? snapshot.secondArm : null;
+    const armBEnabled = Boolean(rawSecondArm && rawSecondArm.enabled === true);
+    const rawArmDeg = rawSecondArm
+      ? (Number.isFinite(rawSecondArm.angleDeg) ? rawSecondArm.angleDeg : rawSecondArm.thetaDeg)
+      : 180;
+    const armBDeg = clampArmBAngleDeg(rawArmDeg);
+    const armBDir = armBEnabled ? getArmDirection(armBDeg) : null;
+    const miniScale = getMiniSkyScale(proj.skyRadius);
+
+    // Pack pulses into pre-allocated Float32Arrays (0.0 merge, 1.0 Arm A, 2.0 Arm B)
     for (let i = 0; i < 8; i += 1) {
       const p = pulses[i];
       const o = i * 4;
@@ -428,7 +444,7 @@ export function createWebGL2Renderer(gl) {
         pulsesBuf[o + 1] = p.worldY;
         pulsesBuf[o + 2] = p.ageSec;
         pulsesBuf[o + 3] = p.intensity;
-        pulseMeridianBuf[i] = p.isMeridian ? 1.0 : 0.0;
+        pulseMeridianBuf[i] = p.isMeridian ? (p.arm === "secondary" ? 2.0 : 1.0) : 0.0;
       } else {
         pulsesBuf[o] = 0;
         pulsesBuf[o + 1] = 0;
@@ -439,7 +455,7 @@ export function createWebGL2Renderer(gl) {
     }
 
     // -------------------------------------------------------------------------
-    // PASSES 0 + 1 + 2: Sky Backdrop + Astrolabe + Golden Solstice Meridian + Ripples
+    // PASSES 0 + 1 + 2: Sky Backdrop + Astrolabe + Golden Solstice Meridian + Arm B + Ripples
     // -------------------------------------------------------------------------
     gl.disable(gl.BLEND);
     gl.useProgram(programs.sky.program);
@@ -459,6 +475,12 @@ export function createWebGL2Renderer(gl) {
     gl.uniform1f(uSky.u_highlightRingRadius, highlightRingRadius || 0);
     gl.uniform4fv(uSky.u_pulses, pulsesBuf);
     gl.uniform1fv(uSky.u_pulseIsMeridian, pulseMeridianBuf);
+    gl.uniform1f(uSky.u_armBEnabled, armBEnabled ? 1.0 : 0.0);
+    gl.uniform2f(uSky.u_armBDir, armBDir ? armBDir.dx : 0.0, armBDir ? armBDir.dy : -1.0);
+    gl.uniform2f(uSky.u_armBPerp, armBDir ? armBDir.px : -1.0, armBDir ? armBDir.py : 0.0);
+    gl.uniform1i(uSky.u_armBHandleState, armBEnabled ? (armHandleStateCode || 0) : 0);
+    gl.uniform1f(uSky.u_armBSnappedDeg, armBEnabled && Number.isFinite(armSnappedDetent) ? armSnappedDetent : -1.0);
+    gl.uniform1f(uSky.u_miniScale, miniScale);
     gl.bindVertexArray(emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
@@ -988,7 +1010,8 @@ export function createWebGL2Renderer(gl) {
         gl.uniform1f(uOv.u_dpr, glu.dpr);
         gl.bindVertexArray(quadVao);
 
-        const sparkCol = isDaylight ? DAYLIGHT_PALETTE.brassStrong.vec3 : MIDNIGHT_PALETTE.brassSpark.vec3;
+        const sparkColA = isDaylight ? DAYLIGHT_PALETTE.brassStrong.vec3 : MIDNIGHT_PALETTE.brassSpark.vec3;
+        const sparkColB = isDaylight ? DAYLIGHT_PALETTE.armB.needle.vec3 : MIDNIGHT_PALETTE.armB.spark.vec3;
         const bgVec3 = (isDaylight ? DAYLIGHT_PALETTE : MIDNIGHT_PALETTE).skyCenter.vec3;
         for (let i = 0; i < 8; i += 1) {
           const p = pulses[i];
@@ -996,7 +1019,40 @@ export function createWebGL2Renderer(gl) {
           const attack = Math.min(1, p.ageSec / 0.025);
           const glintEnv = attack * Math.exp(-p.ageSec * 11.5) * p.intensity;
           if (glintEnv <= 0.005) continue;
-          drawOverlayQuad(uOv, glu, p.worldX, p.worldY, 22.0, 6, 0, 1.0, 0.0, sparkCol, bgVec3, glintEnv * (isDaylight ? 0.65 : 0.85), themeMix);
+          const isArmBPulse = Boolean(p.isMeridian && p.arm === "secondary");
+          if (isArmBPulse) {
+            drawOverlayQuad(
+              uOv,
+              glu,
+              p.worldX,
+              p.worldY,
+              18.5,
+              6,
+              0,
+              1.0,
+              armBDir ? armBDir.rad : 0.0,
+              sparkColB,
+              bgVec3,
+              glintEnv * (isDaylight ? 0.62 : 0.80),
+              themeMix
+            );
+          } else {
+            drawOverlayQuad(
+              uOv,
+              glu,
+              p.worldX,
+              p.worldY,
+              22.0,
+              6,
+              0,
+              1.0,
+              0.0,
+              sparkColA,
+              bgVec3,
+              glintEnv * (isDaylight ? 0.65 : 0.85),
+              themeMix
+            );
+          }
         }
       }
     }

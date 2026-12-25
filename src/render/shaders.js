@@ -156,6 +156,12 @@ uniform float u_ringRadii[8];
 uniform float u_highlightRingRadius;
 uniform vec4  u_pulses[8];
 uniform float u_pulseIsMeridian[8];
+uniform float u_armBEnabled;
+uniform vec2  u_armBDir;
+uniform vec2  u_armBPerp;
+uniform int   u_armBHandleState;
+uniform float u_armBSnappedDeg;
+uniform float u_miniScale;
 
 out vec4 fragColor;
 ${GLSL_NOISE_COMMON}
@@ -436,9 +442,148 @@ void main() {
     col = mix(col, ringCol, wire * taper * mix(0.13, 0.18, u_themeMix));
   }
 
+  // ---------------- Pass 2b: Rotatable Second Meridian Arm ("Arm B", CARILLON v1.1) ----------------
+  float miniS = max(u_miniScale, 0.48);
+  float rHandleTrackCss = rOuterCss + 12.0 * miniS;
+  if (u_armBEnabled > 0.5) {
+    vec3 armBColMn  = vec3(0.7804, 0.6157, 0.4196); // #C79D6B
+    vec3 armBColDl  = vec3(0.4863, 0.3176, 0.1412); // #7C5124
+    vec3 armBAuraMn = vec3(0.7216, 0.5412, 0.3373); // #B88A56
+    vec3 armBCol    = mix(armBColMn, armBColDl, u_themeMix);
+    vec3 hRestCol   = mix(mnBrassPrim, dlBronzeDeep, u_themeMix); // #D4AF6A MN / #6E4D16 DL
+    vec3 hActCol    = mix(mnBrassStr, dlBronzeDeep, u_themeMix);  // #E8C987 MN / #6E4D16 DL
+    vec3 hDragCol   = mix(mnBrassSpk, dlBronzeDeep, u_themeMix);  // #FFF0C8 MN / #6E4D16 DL
+    vec3 hFillCol   = mix(mnZenith, dlCenter, u_themeMix);        // #0F1729 MN / #F4EFE4 DL
+
+    bool isActiveH = (u_armBHandleState >= 1);
+    bool isDragH   = (u_armBHandleState == 2);
+    float hOuterR  = (isDragH ? 8.0 : (isActiveH ? 7.5 : 6.5)) * miniS;
+    float hStroke  = isDragH ? 2.0 : (isActiveH ? 1.75 : 1.5);
+    // D-V11-15: Arm B rest needle alpha 0.54 (Midnight) / 0.58 (Daylight)
+    float armAlphaMn = isDragH ? 0.80 : (isActiveH ? 0.66 : 0.54);
+    float armAlphaDl = isDragH ? 0.86 : (isActiveH ? 0.72 : 0.58);
+
+    // 1. Travel guide arc [15°, 345°] during hover / drag / focus (+ 15°/345° stop bars)
+    if (isActiveH) {
+      float angCw = (cssR > 1e-3) ? mod(atan(relCss.x, relCss.y) + 6.2831853, 6.2831853) : 0.0;
+      float inTravel = step(0.2617994, angCw) * step(angCw, 6.0213859);
+      float trackLine = (1.0 - smoothstep(0.375 - aaCss, 0.375 + aaCss, abs(cssR - rHandleTrackCss))) * inTravel;
+      float trackA = isDragH ? 0.30 : 0.22;
+      col = mix(col, hRestCol, trackLine * trackA);
+
+      if (isDragH || u_armBHandleState == 3) {
+        vec2 stopDirs[2] = vec2[2](vec2(0.2588190, 0.9659258), vec2(-0.2588190, 0.9659258));
+        for (int s = 0; s < 2; s++) {
+          vec2 sd = stopDirs[s];
+          vec2 sp = vec2(sd.y, -sd.x);
+          float sAlong = dot(relCss, sd);
+          float sOff = abs(dot(relCss, sp));
+          float stopTick = (1.0 - smoothstep(0.55 - aaCss, 0.55 + aaCss, sOff))
+                         * (1.0 - smoothstep(3.5 * miniS - aaCss, 3.5 * miniS + aaCss, abs(sAlong - rHandleTrackCss)));
+          col = mix(col, hActCol, stopTick * 0.65);
+        }
+      }
+    }
+
+    // 2. Five detent notches & beads (90, 120, 180, 240, 270 deg)
+    vec2 detDirs[5] = vec2[5](
+      vec2( 1.0000000,  0.0000000),
+      vec2( 0.8660254, -0.5000000),
+      vec2( 0.0000000, -1.0000000),
+      vec2(-0.8660254, -0.5000000),
+      vec2(-1.0000000,  0.0000000)
+    );
+    float detDegs[5] = float[5](90.0, 120.0, 180.0, 240.0, 270.0);
+    float detBaseA = isActiveH ? mix(0.64, 0.68, u_themeMix) : mix(0.36, 0.40, u_themeMix);
+    for (int k = 0; k < 5; k++) {
+      vec2 dd = detDirs[k];
+      vec2 dperp = vec2(dd.y, -dd.x);
+      float dAlong = dot(relCss, dd);
+      float dOff = abs(dot(relCss, dperp));
+      float dNotch = (1.0 - smoothstep(0.575 - aaCss, 0.575 + aaCss, dOff))
+                   * smoothstep(rOuterCss - 0.3, rOuterCss + 0.2, dAlong)
+                   * (1.0 - smoothstep(rOuterCss + 5.3 * miniS, rOuterCss + 5.8 * miniS, dAlong));
+      col = mix(col, hRestCol, dNotch * detBaseA * 0.85);
+
+      vec2 dp = relCss - dd * (rOuterCss + 7.5 * miniS);
+      bool isSnap = abs(u_armBSnappedDeg - detDegs[k]) < 0.1;
+      if (isSnap) {
+        float jewel = 1.0 - smoothstep(3.0 * miniS - aaCss, 3.0 * miniS + aaCss, abs(dp.x) + abs(dp.y));
+        col = mix(col, hDragCol, jewel * 0.95);
+      } else {
+        float bead = 1.0 - smoothstep(1.8 * miniS - aaCss, 1.8 * miniS + aaCss, length(dp));
+        col = mix(col, hRestCol, bead * detBaseA);
+      }
+    }
+
+    // 3. Arm B 1.00px antique-brass needle shaft (stops strictly at rHandleTrackCss - hOuterR: G13!)
+    float alongB = dot(relCss, u_armBDir);
+    float distOffB = abs(dot(relCss, u_armBPerp));
+    float shaftEnd = rHandleTrackCss - hOuterR;
+    if (alongB > rInnerClearCss && alongB < shaftEnd) {
+      float taperB = smoothstep(rInnerClearCss, rInnerClearCss + 10.0, alongB)
+                   * (1.0 - smoothstep(shaftEnd - 2.0, shaftEnd, alongB));
+      float wireB = 1.0 - smoothstep(0.50 * u_dpr - aaPx, 0.50 * u_dpr + aaPx, distOffB * u_dpr);
+      float auraB = exp(-(distOffB * distOffB) / 16.0) * 0.08 * taperB * (1.0 - smoothstep(0.35, 0.55, u_themeMix));
+      col += armBAuraMn * auraB;
+      col = mix(col, armBCol, wireB * taperB * mix(armAlphaMn, armAlphaDl, u_themeMix));
+    }
+
+    // Inner watchmaker collet bead at rInnerClearCss + 6.0 * miniS
+    vec2 colletP = relCss - u_armBDir * (rInnerClearCss + 6.0 * miniS);
+    float collet = 1.0 - smoothstep(2.0 * miniS - aaCss, 2.0 * miniS + aaCss, length(colletP));
+    col = mix(col, hRestCol, collet * mix(0.65, 0.72, u_themeMix));
+
+    // 4. Open Circular Brass Compass Ring Handle at u_armBDir * rHandleTrackCss (ZERO canvas focus ring per D-V11-12!)
+    vec2 hp = relCss - u_armBDir * rHandleTrackCss;
+    float hr = length(hp);
+    vec3 hCol = isActiveH ? hActCol : hRestCol;
+    float hAlpha = isActiveH ? 0.96 : 0.88;
+
+    float innerR = max(hOuterR - hStroke * 0.5, 1.0);
+    float fillMask = 1.0 - smoothstep(innerR - aaCss, innerR + aaCss, hr);
+    vec3 fillCol = isDragH
+      ? mix(hFillCol, mix(mnBrassStr, dlGiltShim, u_themeMix), 0.24)
+      : hFillCol;
+    col = mix(col, fillCol, fillMask * mix(0.72, 0.82, u_themeMix));
+
+    float ringStroke = 1.0 - smoothstep(hStroke * 0.5 - aaCss, hStroke * 0.5 + aaCss, abs(hr - hOuterR));
+    col = mix(col, hCol, ringStroke * hAlpha);
+
+    // Two micro tangential knurled grip ears along +/- u_armBPerp
+    float hRadOff = abs(dot(hp, u_armBDir));
+    float hTangOff = abs(dot(hp, u_armBPerp));
+    float gripEar = (1.0 - smoothstep(0.50 - aaCss, 0.50 + aaCss, hRadOff))
+                  * smoothstep(hOuterR - 0.2, hOuterR + 0.3, hTangOff)
+                  * (1.0 - smoothstep(hOuterR + 2.2 * miniS - aaCss, hOuterR + 2.2 * miniS + aaCss, hTangOff));
+    col = mix(col, hCol, gripEar * hAlpha * 0.85);
+
+    float dotR = (isDragH ? 2.0 : 1.5) * miniS;
+    float pivotDot = 1.0 - smoothstep(dotR - aaCss, dotR + aaCss, hr);
+    col = mix(col, isDragH ? hDragCol : hCol, pivotDot * 0.85);
+
+    // Hover halo ONLY on pointer hover (u_armBHandleState == 1); DOM CSS owns keyboard focus ring (D-V11-12)
+    if (u_armBHandleState == 1) {
+      float haloR = 11.0 * miniS;
+      float halo = 1.0 - smoothstep(0.5 - aaCss, 0.5 + aaCss, abs(hr - haloR));
+      col = mix(col, hActCol, halo * mix(0.26, 0.20, u_themeMix));
+    }
+    // Calm snap confirmation ring during active detent drag
+    if (isDragH && u_armBSnappedDeg > 0.0) {
+      float snapR = 12.5 * miniS;
+      float snapRing = 1.0 - smoothstep(0.625 - aaCss, 0.625 + aaCss, abs(hr - snapR));
+      col = mix(col, hDragCol, snapRing * 0.78);
+    }
+  }
+
   // ---------------- Crossing Shimmer & Concentric Brass Ripples (u_pulses[8]) ----------------
   float mnWeight = 1.0 - smoothstep(0.35, 0.55, u_themeMix);
   float dlWeight = smoothstep(0.45, 0.65, u_themeMix);
+  vec3 armBMnCol   = vec3(0.7804, 0.6157, 0.4196); // #C79D6B
+  vec3 armBMnAura  = vec3(0.7216, 0.5412, 0.3373); // #B88A56
+  vec3 armBMnSpark = vec3(0.9725, 0.8745, 0.7059); // #F8DFB4
+  vec3 armBDlCol   = vec3(0.4863, 0.3176, 0.1412); // #7C5124
+  vec3 armBDlAura  = vec3(0.6039, 0.4078, 0.1961); // #9A6832
 
   for (int i = 0; i < 8; i++) {
     vec4 pulse = u_pulses[i];
@@ -448,26 +593,68 @@ void main() {
 
     vec2 pCss = pulse.xy * (u_scalePx / u_dpr);
     float rPx = length(relCss - pCss);
-    bool isMer = u_pulseIsMeridian[i] > 0.5;
+    float merKind = u_pulseIsMeridian[i];
+    bool isArmA = merKind > 0.5 && merKind < 1.5;
+    bool isArmB = merKind > 1.5;
 
     if (u_reducedMotion > 0.5) {
       // Stationary 420ms calm brass glow halo (UX_SPEC §9.3, SHADER §4.2.3)
       if (age <= 0.45) {
         float envR = smoothstep(0.0, 0.045, age) * (1.0 - smoothstep(0.18, 0.42, age)) * intensity;
         float halo = exp(-(rPx * rPx) / 196.0) * envR * 0.55;
-        col += mnBrassStr * halo * mnWeight;
-        col = mix(col, dlGiltShim, clamp(halo * 0.72 * dlWeight, 0.0, 0.65));
+        vec3 rmMn = isArmB ? armBMnCol : mnBrassStr;
+        vec3 rmDl = isArmB ? armBDlAura : dlGiltShim;
+        col += rmMn * halo * mnWeight;
+        col = mix(col, rmDl, clamp(halo * 0.72 * dlWeight, 0.0, 0.65));
       }
       continue;
     }
 
     float attack = smoothstep(0.0, 0.045, age);
+
+    if (isArmB) {
+      if (age > 1.08) continue;
+      float decayB = exp(-age * 3.65) * (1.0 - smoothstep(0.86, 1.05, age));
+      float envB = attack * decayB * intensity;
+      if (envB <= 1e-4) continue;
+
+      // 1. Localized Rotated Arm B Needle Shimmer (only while Arm B enabled)
+      if (u_armBEnabled > 0.5) {
+        float alongB = dot(relCss, u_armBDir);
+        float distOffB = abs(dot(relCss, u_armBPerp));
+        if (alongB > rInnerClearCss && alongB < rHandleTrackCss) {
+          float pulseAlongB = dot(pCss, u_armBDir);
+          float sigmaL = 16.0 + 56.0 * sqrt(max(age, 0.0));
+          float dl = alongB - pulseAlongB;
+          float coreB = exp(-(distOffB * distOffB) / (2.2 * 2.2)) * exp(-(dl * dl) / (sigmaL * sigmaL));
+          float haloB = exp(-(distOffB * distOffB) / (11.5 * 11.5)) * exp(-(dl * dl) / ((sigmaL * 1.2) * (sigmaL * 1.2)));
+          col += (armBMnSpark * coreB * 0.85 + armBMnCol * haloB * 0.30) * envB * mnWeight;
+          float dlWB = clamp((coreB * 0.72 + haloB * 0.28) * envB * dlWeight, 0.0, 0.82);
+          col = mix(col, mix(dlWashAmb, armBDlAura, clamp(coreB * 1.3, 0.0, 1.0)), dlWB);
+        }
+      }
+
+      // 2. Tighter Concentric Expanding Echo Ripples (1.05s)
+      float r1B = 5.5 + 44.0 * (1.0 - exp(-age * 4.5));
+      float w1B = mix(1.40, 0.65, clamp(age / 1.05, 0.0, 1.0));
+      float dr1B = (rPx - r1B) / w1B;
+      float ring1B = exp(-(dr1B * dr1B)) * envB * 0.74;
+      float r2B = r1B * 0.62;
+      float dr2B = (rPx - r2B) / (w1B * 0.85);
+      float ring2B = exp(-(dr2B * dr2B)) * envB * 0.25;
+
+      col += (armBMnCol * ring1B + armBMnAura * ring2B) * mnWeight;
+      col = mix(col, armBDlCol, clamp(ring1B * 0.64 * dlWeight, 0.0, 0.82));
+      col = mix(col, armBDlAura, clamp(ring2B * 0.38 * dlWeight, 0.0, 0.62));
+      continue;
+    }
+
     float decay  = exp(-age * 3.35) * (1.0 - smoothstep(0.95, 1.15, age));
     float env    = attack * decay * intensity;
     if (env <= 1e-4) continue;
 
-    // 1. Localized Meridian Wire Shimmer (meridian pulses only, not off-meridian merges)
-    if (isMer && relCss.y > 0.0) {
+    // 1. Localized Meridian Wire Shimmer (Arm A crossings only, not off-meridian merges)
+    if (isArmA && relCss.y > 0.0) {
       float sigmaY = 18.0 + 62.0 * sqrt(max(age, 0.0));
       float dy = relCss.y - pCss.y;
       float wireCore = exp(-(dxCss * dxCss) / (2.6 * 2.6)) * exp(-(dy * dy) / (sigmaY * sigmaY));
@@ -1418,10 +1605,13 @@ void main() {
     return;
   }
 
-  // Mode 6: Foreground 4-point brass micro-spark (first 260ms of meridian strike / merger)
-  float glint = exp(-abs(p.x) * 0.75) * exp(-abs(p.y) * 0.16)
-              + exp(-abs(p.y) * 0.75) * exp(-abs(p.x) * 0.16);
-  float core = exp(-dot(p, p) / 4.5);
+  // Mode 6: Foreground 4-point brass micro-spark (first 260ms of meridian strike / merger; rotates with u_rotAngle for Arm B)
+  float cr6 = cos(u_rotAngle);
+  float sr6 = sin(u_rotAngle);
+  vec2 sp = vec2(p.x * cr6 - p.y * sr6, p.x * sr6 + p.y * cr6);
+  float glint = exp(-abs(sp.x) * 0.75) * exp(-abs(sp.y) * 0.16)
+              + exp(-abs(sp.y) * 0.75) * exp(-abs(sp.x) * 0.16);
+  float core = exp(-dot(sp, sp) / 4.5);
   float val = clamp((glint + core * 0.7) * u_alpha, 0.0, 1.0);
   if (val <= 0.004) discard;
   if (u_themeMix < 0.5) {

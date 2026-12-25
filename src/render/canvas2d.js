@@ -18,11 +18,15 @@ import {
   MIDNIGHT_PALETTE,
   computeDefaultHarmonicRings,
   getBodyRadiusCss,
+  getMiniSkyScale,
   getStarRadiusCss,
   getTrailToken,
   hexToRgba,
   mixHexRgba
 } from "./palettes.js";
+import { clampArmBAngleDeg, getArmDirection } from "../engine/meridian.js";
+
+const ARM_B_DETENTS_DEG = Object.freeze([90, 120, 180, 240, 270]);
 
 /**
  * Deterministic Mulberry32 PRNG (identical starfield & cotton-rag grain across runs).
@@ -101,9 +105,12 @@ function generateStarfield(width, height, seed = 1789) {
 /**
  * Draw 4-point concave astroid cartographic star (Daylight copperplate folio).
  */
-function drawAstroidStar(ctx, x, y, r, color, alpha) {
+function drawAstroidStar(ctx, x, y, r, color, alpha, rotRad = 0) {
   ctx.save();
   ctx.translate(x, y);
+  if (rotRad !== 0) {
+    ctx.rotate(rotRad);
+  }
   ctx.beginPath();
   ctx.moveTo(0, -r);
   ctx.quadraticCurveTo(0, 0, r, 0);
@@ -342,13 +349,17 @@ function drawAstrolabeAndMeridian2D(ctx, params) {
     cx,
     cy,
     scale,
+    skyRadius,
     themeMix,
     reducedMotion,
     starCount,
     starClearCss,
     ringRadii,
     highlightRingRadius,
-    pulses
+    pulses,
+    secondArm = null,
+    armHandleStateCode = 0,
+    armSnappedDetent = null
   } = params;
 
   const isDaylight = themeMix >= 0.5;
@@ -482,6 +493,203 @@ function drawAstrolabeAndMeridian2D(ctx, params) {
     ctx.stroke();
   }
 
+  // Pass 2b: Rotatable Second Meridian Arm ("Arm B", CARILLON v1.1 — visual parity with WebGL2)
+  // Zero pixels & zero Canvas 2D calls when secondArm is absent or disabled (TC-11.1.8)!
+  let armBDir = null;
+  let armBShaftEnd = rOuterCss + 5.5;
+  if (secondArm && secondArm.enabled === true) {
+    const mini = getMiniSkyScale(skyRadius);
+    const rawDeg = Number.isFinite(secondArm.angleDeg) ? secondArm.angleDeg : secondArm.thetaDeg;
+    const angleDeg = clampArmBAngleDeg(rawDeg);
+    armBDir = getArmDirection(angleDeg);
+    // Right-handed world (+y UP) -> Canvas 2D (+y DOWN) via single-source-of-truth getArmDirection (MC-11-01(b))
+    const ux = armBDir.dx;
+    const uy = -armBDir.dy;
+    const px = armBDir.px;
+    const py = -armBDir.py;
+
+    const rHandleTrackCss = rOuterCss + 12.0 * mini;
+    const hState = Number.isInteger(secondArm.handleState) ? secondArm.handleState : (armHandleStateCode || 0);
+    const snappedDeg =
+      secondArm.snappedDeg !== undefined
+        ? secondArm.snappedDeg
+        : (Number.isFinite(armSnappedDetent) ? armSnappedDetent : -1);
+    const isActiveH = hState >= 1;
+    const isDragH = hState === 2;
+    const hOuterR = (isDragH ? 8.0 : (isActiveH ? 7.5 : 6.5)) * mini;
+    const hStroke = isDragH ? 2.0 : (isActiveH ? 1.75 : 1.5);
+    // D-V11-15: Arm B rest needle alpha 0.54 (Midnight) / 0.58 (Daylight)
+    const armAlpha = isDaylight
+      ? (isDragH ? 0.86 : (isActiveH ? 0.72 : 0.58))
+      : (isDragH ? 0.80 : (isActiveH ? 0.66 : 0.54));
+
+    const armBPal = isDaylight ? DAYLIGHT_PALETTE.armB : MIDNIGHT_PALETTE.armB;
+    const needleHex = armBPal.needle.hex;
+    const hRestHex = armBPal.handleRest.hex;
+    const hActHex = armBPal.handleActive.hex;
+    const hDragHex = armBPal.handleDrag.hex;
+    const hFillHex = armBPal.handleFill.hex;
+    const hColorHex = isActiveH ? hActHex : hRestHex;
+    const hAlpha = isActiveH ? 0.96 : 0.88;
+
+    // 1. Travel guide arc [15°, 345°] during hover / drag / focus (+ 15°/345° end-stop ticks)
+    if (isActiveH) {
+      const d15 = getArmDirection(15);
+      const d345 = getArmDirection(345);
+      const startA = Math.atan2(-d15.dy, d15.dx);
+      const rawEndA = Math.atan2(-d345.dy, d345.dx);
+      const endA = rawEndA <= startA ? rawEndA + Math.PI * 2 : rawEndA;
+      ctx.beginPath();
+      ctx.arc(cx, cy, rHandleTrackCss, startA, endA);
+      ctx.strokeStyle = hexToRgba(hRestHex, isDragH ? 0.30 : 0.22);
+      ctx.lineWidth = 0.75;
+      ctx.stroke();
+
+      if (isDragH || hState === 3) {
+        const stopDirs = [d15, d345];
+        ctx.strokeStyle = hexToRgba(hActHex, 0.65);
+        ctx.lineWidth = 1.1;
+        for (let s = 0; s < stopDirs.length; s += 1) {
+          const sd = stopDirs[s];
+          const sux = sd.dx;
+          const suy = -sd.dy;
+          ctx.beginPath();
+          ctx.moveTo(cx + sux * (rHandleTrackCss - 3.5 * mini), cy + suy * (rHandleTrackCss - 3.5 * mini));
+          ctx.lineTo(cx + sux * (rHandleTrackCss + 3.5 * mini), cy + suy * (rHandleTrackCss + 3.5 * mini));
+          ctx.stroke();
+        }
+      }
+    }
+
+    // 2. Five magnetic detent notches & beads (90, 120, 180, 240, 270 deg)
+    const detBaseA = isActiveH ? (isDaylight ? 0.68 : 0.64) : (isDaylight ? 0.40 : 0.36);
+    for (let k = 0; k < ARM_B_DETENTS_DEG.length; k += 1) {
+      const detDeg = ARM_B_DETENTS_DEG[k];
+      const dd = getArmDirection(detDeg);
+      const dux = dd.dx;
+      const duy = -dd.dy;
+
+      // Radial detent notch (rOuterCss .. rOuterCss + 5.5 * mini)
+      ctx.beginPath();
+      ctx.moveTo(cx + dux * rOuterCss, cy + duy * rOuterCss);
+      ctx.lineTo(cx + dux * (rOuterCss + 5.5 * mini), cy + duy * (rOuterCss + 5.5 * mini));
+      ctx.strokeStyle = hexToRgba(hRestHex, detBaseA * 0.85);
+      ctx.lineWidth = 1.15;
+      ctx.stroke();
+
+      const bx = cx + dux * (rOuterCss + 7.5 * mini);
+      const by = cy + duy * (rOuterCss + 7.5 * mini);
+      const isSnap = Math.abs(snappedDeg - detDeg) < 0.1;
+      if (isSnap) {
+        const dr = 3.0 * mini;
+        ctx.beginPath();
+        ctx.moveTo(bx, by - dr);
+        ctx.lineTo(bx + dr, by);
+        ctx.lineTo(bx, by + dr);
+        ctx.lineTo(bx - dr, by);
+        ctx.closePath();
+        ctx.fillStyle = hexToRgba(hDragHex, 0.95);
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.arc(bx, by, 1.8 * mini, 0, Math.PI * 2);
+        ctx.fillStyle = hexToRgba(hRestHex, detBaseA);
+        ctx.fill();
+      }
+    }
+
+    // 3. Arm B 1.00px antique-brass needle shaft (stops strictly at rHandleTrackCss - hOuterR: G13!)
+    const shaftStart = starClearCss;
+    armBShaftEnd = rHandleTrackCss - hOuterR;
+    if (armBShaftEnd > shaftStart) {
+      const sx0 = cx + ux * shaftStart;
+      const sy0 = cy + uy * shaftStart;
+      const sx1 = cx + ux * armBShaftEnd;
+      const sy1 = cy + uy * armBShaftEnd;
+      if (!isDaylight) {
+        ctx.beginPath();
+        ctx.moveTo(sx0, sy0);
+        ctx.lineTo(sx1, sy1);
+        ctx.strokeStyle = hexToRgba(armBPal.aura.hex, 0.08);
+        ctx.lineWidth = 8.0;
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      ctx.moveTo(sx0, sy0);
+      ctx.lineTo(sx1, sy1);
+      ctx.strokeStyle = hexToRgba(needleHex, armAlpha);
+      ctx.lineWidth = 1.0;
+      ctx.stroke();
+    }
+
+    // Inner watchmaker collet bead at starClearCss + 6.0 * mini
+    const colletR = starClearCss + 6.0 * mini;
+    ctx.beginPath();
+    ctx.arc(cx + ux * colletR, cy + uy * colletR, 2.0 * mini, 0, Math.PI * 2);
+    ctx.fillStyle = hexToRgba(hRestHex, isDaylight ? 0.72 : 0.65);
+    ctx.fill();
+
+    // 4. Open Circular Brass Compass Ring Handle at (hx, hy) (ZERO canvas focus ring per D-V11-12!)
+    const hx = cx + ux * rHandleTrackCss;
+    const hy = cy + uy * rHandleTrackCss;
+
+    // Interior aperture mask
+    const innerR = Math.max(hOuterR - hStroke * 0.5, 1.0);
+    ctx.beginPath();
+    ctx.arc(hx, hy, innerR, 0, Math.PI * 2);
+    ctx.fillStyle = isDragH
+      ? mixHexRgba(
+          hFillHex,
+          isDaylight ? DAYLIGHT_PALETTE.brassSpark.hex : MIDNIGHT_PALETTE.brassStrong.hex,
+          0.24,
+          isDaylight ? 0.82 : 0.72
+        )
+      : hexToRgba(hFillHex, isDaylight ? 0.82 : 0.72);
+    ctx.fill();
+
+    // Circular bezel stroke
+    ctx.beginPath();
+    ctx.arc(hx, hy, hOuterR, 0, Math.PI * 2);
+    ctx.strokeStyle = hexToRgba(hColorHex, hAlpha);
+    ctx.lineWidth = hStroke;
+    ctx.stroke();
+
+    // Two micro tangential knurled grip ears along +/- (px, py)
+    const earStart = hOuterR;
+    const earEnd = hOuterR + 2.2 * mini;
+    ctx.beginPath();
+    ctx.moveTo(hx + px * earStart, hy + py * earStart);
+    ctx.lineTo(hx + px * earEnd, hy + py * earEnd);
+    ctx.moveTo(hx - px * earStart, hy - py * earStart);
+    ctx.lineTo(hx - px * earEnd, hy - py * earEnd);
+    ctx.strokeStyle = hexToRgba(hColorHex, hAlpha * 0.85);
+    ctx.lineWidth = 1.0;
+    ctx.stroke();
+
+    // Centered pivot dot
+    ctx.beginPath();
+    ctx.arc(hx, hy, (isDragH ? 2.0 : 1.5) * mini, 0, Math.PI * 2);
+    ctx.fillStyle = hexToRgba(isDragH ? hDragHex : hColorHex, 0.85);
+    ctx.fill();
+
+    // Hover halo ONLY on pointer hover (hState === 1); DOM CSS owns keyboard focus ring (D-V11-12)
+    if (hState === 1) {
+      ctx.beginPath();
+      ctx.arc(hx, hy, 11.0 * mini, 0, Math.PI * 2);
+      ctx.strokeStyle = hexToRgba(hActHex, isDaylight ? 0.20 : 0.26);
+      ctx.lineWidth = 1.0;
+      ctx.stroke();
+    }
+    // Calm snap confirmation ring during active detent drag
+    if (isDragH && snappedDeg > 0) {
+      ctx.beginPath();
+      ctx.arc(hx, hy, 12.5 * mini, 0, Math.PI * 2);
+      ctx.strokeStyle = hexToRgba(hDragHex, 0.78);
+      ctx.lineWidth = 1.25;
+      ctx.stroke();
+    }
+  }
+
   // Active crossing pulses & merge ripples
   if (pulses && pulses.length > 0) {
     ctx.save();
@@ -491,6 +699,7 @@ function drawAstrolabeAndMeridian2D(ctx, params) {
       if (!p || p.ageSec < 0 || p.ageSec > 1.20 || p.intensity <= 0) continue;
       const px = cx + p.worldX * scale;
       const py = cy - p.worldY * scale;
+      const isArmBPulse = Boolean(p.isMeridian && p.arm === "secondary");
 
       if (reducedMotion) {
         if (p.ageSec <= 0.45) {
@@ -498,7 +707,9 @@ function drawAstrolabeAndMeridian2D(ctx, params) {
           const dec = p.ageSec <= 0.18 ? 1 : Math.max(0, 1 - (p.ageSec - 0.18) / 0.24);
           const env = att * dec * p.intensity * 0.55;
           const rg = ctx.createRadialGradient(px, py, 0, px, py, 22);
-          const col = isDaylight ? DAYLIGHT_PALETTE.brassSpark.hex : MIDNIGHT_PALETTE.brassStrong.hex;
+          const col = isArmBPulse
+            ? (isDaylight ? DAYLIGHT_PALETTE.armB.aura.hex : MIDNIGHT_PALETTE.armB.needle.hex)
+            : (isDaylight ? DAYLIGHT_PALETTE.brassSpark.hex : MIDNIGHT_PALETTE.brassStrong.hex);
           rg.addColorStop(0, hexToRgba(col, env));
           rg.addColorStop(1, hexToRgba(col, 0));
           ctx.fillStyle = rg;
@@ -511,11 +722,78 @@ function drawAstrolabeAndMeridian2D(ctx, params) {
 
       const age = p.ageSec;
       const att = Math.min(1, age / 0.045);
+
+      if (isArmBPulse) {
+        if (age > 1.08) continue;
+        const tailCutB = age < 0.86 ? 1 : Math.max(0, 1 - (age - 0.86) / 0.19);
+        const envB = att * Math.exp(-age * 3.65) * tailCutB * p.intensity;
+        if (envB <= 0.002) continue;
+
+        // Localized rotated Arm B wire shimmer along armBDir (while Arm B is enabled)
+        if (armBDir) {
+          const ux = armBDir.dx;
+          const uy = -armBDir.dy;
+          const pulseAlong = p.worldX * scale * armBDir.dx + p.worldY * scale * armBDir.dy;
+          const sigmaL = 16.0 + 56.0 * Math.sqrt(age);
+          const r0 = Math.max(starClearCss, pulseAlong - sigmaL * 1.4);
+          const r1 = Math.min(armBShaftEnd, pulseAlong + sigmaL * 1.4);
+          if (r1 > r0) {
+            const x0 = cx + ux * r0;
+            const y0 = cy + uy * r0;
+            const x1 = cx + ux * r1;
+            const y1 = cy + uy * r1;
+            const midStop = Math.max(0.05, Math.min(0.95, (pulseAlong - r0) / (r1 - r0)));
+            const shimHex = isDaylight ? DAYLIGHT_PALETTE.armB.aura.hex : MIDNIGHT_PALETTE.armB.spark.hex;
+            const haloHex = isDaylight ? DAYLIGHT_PALETTE.washAmber.hex : MIDNIGHT_PALETTE.armB.needle.hex;
+
+            const hg = ctx.createLinearGradient(x0, y0, x1, y1);
+            hg.addColorStop(0, hexToRgba(haloHex, 0));
+            hg.addColorStop(midStop, hexToRgba(haloHex, envB * 0.28));
+            hg.addColorStop(1, hexToRgba(haloHex, 0));
+            ctx.beginPath();
+            ctx.moveTo(x0, y0);
+            ctx.lineTo(x1, y1);
+            ctx.strokeStyle = hg;
+            ctx.lineWidth = 22.0;
+            ctx.stroke();
+
+            const vg = ctx.createLinearGradient(x0, y0, x1, y1);
+            vg.addColorStop(0, hexToRgba(shimHex, 0));
+            vg.addColorStop(midStop, hexToRgba(shimHex, envB * (isDaylight ? 0.70 : 0.85)));
+            vg.addColorStop(1, hexToRgba(shimHex, 0));
+            ctx.beginPath();
+            ctx.moveTo(x0, y0);
+            ctx.lineTo(x1, y1);
+            ctx.strokeStyle = vg;
+            ctx.lineWidth = 4.5;
+            ctx.stroke();
+          }
+        }
+
+        // Tighter expanding echo ripples (1.05s)
+        const r1B = 5.5 + 44.0 * (1 - Math.exp(-age * 4.5));
+        const w1B = 1.40 + (0.65 - 1.40) * Math.min(1, age / 1.05);
+        const armBPrimHex = isDaylight ? DAYLIGHT_PALETTE.armB.needle.hex : MIDNIGHT_PALETTE.armB.needle.hex;
+        const armBAuraHex = isDaylight ? DAYLIGHT_PALETTE.armB.aura.hex : MIDNIGHT_PALETTE.armB.aura.hex;
+        ctx.beginPath();
+        ctx.arc(px, py, r1B, 0, Math.PI * 2);
+        ctx.strokeStyle = hexToRgba(armBPrimHex, envB * (isDaylight ? 0.64 : 0.74));
+        ctx.lineWidth = w1B;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(px, py, r1B * 0.62, 0, Math.PI * 2);
+        ctx.strokeStyle = hexToRgba(armBAuraHex, envB * (isDaylight ? 0.38 : 0.25));
+        ctx.lineWidth = w1B * 0.85;
+        ctx.stroke();
+        continue;
+      }
+
       const tailCut = age < 0.95 ? 1 : Math.max(0, 1 - (age - 0.95) / 0.20);
       const env = att * Math.exp(-age * 3.35) * tailCut * p.intensity;
       if (env <= 0.002) continue;
 
-      // Localized Meridian wire shimmer (only for meridian crossings)
+      // Localized Meridian wire shimmer (only for Arm A meridian crossings)
       if (p.isMeridian) {
         const sigmaY = 18.0 + 62.0 * Math.sqrt(age);
         const y0 = Math.max(merTopY, py - sigmaY * 1.4);
@@ -1415,7 +1693,8 @@ function drawReticlesAndSparks2D(ctx, params) {
     reticleDrawProgress,
     reticleAlpha,
     reticleRotRad,
-    pulses
+    pulses,
+    armBRad = 0
   } = params;
 
   const isDaylight = themeMix >= 0.5;
@@ -1494,14 +1773,27 @@ function drawReticlesAndSparks2D(ctx, params) {
       if (env <= 0.008) continue;
       const px = cx + p.worldX * scale;
       const py = cy - p.worldY * scale;
-      const arm = 12.0 * (0.7 + 0.3 * env);
-      const col = isDaylight ? DAYLIGHT_PALETTE.brassStrong.hex : MIDNIGHT_PALETTE.brassSpark.hex;
-      drawAstroidStar(ctx, px, py, arm, col, env * (isDaylight ? 0.65 : 0.85));
-      if (isDaylight) {
-        ctx.beginPath();
-        ctx.arc(px, py, 2.0, 0, Math.PI * 2);
-        ctx.fillStyle = hexToRgba(DAYLIGHT_PALETTE.brassGiltInner.hex, env * 0.80);
-        ctx.fill();
+      const isArmBPulse = Boolean(p.isMeridian && p.arm === "secondary");
+      if (isArmBPulse) {
+        const arm = 10.2 * (0.7 + 0.3 * env);
+        const col = isDaylight ? DAYLIGHT_PALETTE.armB.needle.hex : MIDNIGHT_PALETTE.armB.spark.hex;
+        drawAstroidStar(ctx, px, py, arm, col, env * (isDaylight ? 0.62 : 0.80), armBRad);
+        if (isDaylight) {
+          ctx.beginPath();
+          ctx.arc(px, py, 1.7, 0, Math.PI * 2);
+          ctx.fillStyle = hexToRgba(DAYLIGHT_PALETTE.armB.aura.hex, env * 0.75);
+          ctx.fill();
+        }
+      } else {
+        const arm = 12.0 * (0.7 + 0.3 * env);
+        const col = isDaylight ? DAYLIGHT_PALETTE.brassStrong.hex : MIDNIGHT_PALETTE.brassSpark.hex;
+        drawAstroidStar(ctx, px, py, arm, col, env * (isDaylight ? 0.65 : 0.85));
+        if (isDaylight) {
+          ctx.beginPath();
+          ctx.arc(px, py, 2.0, 0, Math.PI * 2);
+          ctx.fillStyle = hexToRgba(DAYLIGHT_PALETTE.brassGiltInner.hex, env * 0.80);
+          ctx.fill();
+        }
       }
     }
     ctx.restore();
@@ -1546,11 +1838,29 @@ export function renderSkySceneTo2D(ctx, params) {
     slingOriginWorld = null,
     slingPointerWorld = null,
     slingCancelArmed = false,
+    secondArm = undefined,
+    armHandleStateCode = 0,
+    armSnappedDetent = null,
     skipBackdrop = false,
     grainPattern = null,
     starfield = null,
     includeHeroStars = true
   } = params;
+
+  const resolvedSecondArm =
+    secondArm !== undefined
+      ? secondArm
+      : (snapshot && snapshot.secondArm ? snapshot.secondArm : null);
+  const armBRad =
+    resolvedSecondArm && resolvedSecondArm.enabled === true
+      ? getArmDirection(
+          clampArmBAngleDeg(
+            Number.isFinite(resolvedSecondArm.angleDeg)
+              ? resolvedSecondArm.angleDeg
+              : resolvedSecondArm.thetaDeg
+          )
+        ).rad
+      : 0;
 
   const bodies = snapshot && Array.isArray(snapshot.bodies) ? snapshot.bodies : [];
   const renderPos = snapshot ? snapshot.renderPositions : null;
@@ -1588,18 +1898,22 @@ export function renderSkySceneTo2D(ctx, params) {
     });
   }
 
-  // Pass 1 & 2: Astrolabe rings + Golden Solstice Meridian + pulses
+  // Pass 1 & 2: Astrolabe rings + Golden Solstice Meridian + Arm B + pulses
   drawAstrolabeAndMeridian2D(ctx, {
     cx,
     cy,
     scale,
+    skyRadius,
     themeMix,
     reducedMotion,
     starCount: stars.length,
     starClearCss,
     ringRadii,
     highlightRingRadius,
-    pulses
+    pulses,
+    secondArm: resolvedSecondArm,
+    armHandleStateCode,
+    armSnappedDetent
   });
 
   // Pass 3: Orbital ribbon trails
@@ -1696,7 +2010,8 @@ export function renderSkySceneTo2D(ctx, params) {
     reticleDrawProgress,
     reticleAlpha,
     reticleRotRad,
-    pulses
+    pulses,
+    armBRad
   });
 }
 
@@ -1843,6 +2158,8 @@ export function createCanvas2DRenderer(canvas, options = {}) {
       slingOriginWorld: renderCtx.slingOriginWorld,
       slingPointerWorld: renderCtx.slingPointerWorld,
       slingCancelArmed: renderCtx.slingCancelArmed,
+      armHandleStateCode: renderCtx.armHandleStateCode,
+      armSnappedDetent: renderCtx.armSnappedDetent,
       skipBackdrop: hasCache && typeof ctx.drawImage === "function",
       grainPattern,
       starfield: cachedStarfield,

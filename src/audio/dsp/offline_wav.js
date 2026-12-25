@@ -100,11 +100,13 @@ function fftInPlace(re, im, invert) {
  * @param {Float32Array} ir
  * @returns {Float64Array}
  */
-export function convolveChannel(input, ir) {
+function initConvolutionState(input, ir) {
   const totalSamples = input.length;
   const out = new Float64Array(totalSamples);
   const irLen = ir.length;
-  if (totalSamples === 0 || irLen === 0) return out;
+  if (totalSamples === 0 || irLen === 0) {
+    return { empty: true, out, totalSamples, numInputBlocks: 0 };
+  }
 
   const B = CONV_BLOCK_SIZE;
   const N = CONV_FFT_SIZE;
@@ -133,46 +135,114 @@ export function convolveChannel(input, ir) {
     xImRing[p] = new Float64Array(N);
   }
 
-  const accRe = new Float64Array(N);
-  const accIm = new Float64Array(N);
+  return {
+    empty: false,
+    input,
+    totalSamples,
+    B,
+    N,
+    numInputBlocks,
+    numIrParts,
+    irReParts,
+    irImParts,
+    xReRing,
+    xImRing,
+    accRe: new Float64Array(N),
+    accIm: new Float64Array(N),
+    out,
+  };
+}
 
-  for (let blk = 0; blk < numInputBlocks; blk += 1) {
-    const slot = blk % numIrParts;
-    const xRe = xReRing[slot];
-    const xIm = xImRing[slot];
-    xRe.fill(0);
-    xIm.fill(0);
+function stepConvolutionBlock(state, blk) {
+  const {
+    input,
+    totalSamples,
+    B,
+    N,
+    numIrParts,
+    irReParts,
+    irImParts,
+    xReRing,
+    xImRing,
+    accRe,
+    accIm,
+    out,
+  } = state;
 
-    const base = blk * B;
-    const count = Math.min(B, totalSamples - base);
-    for (let i = 0; i < count; i += 1) {
-      xRe[i] = input[base + i];
-    }
-    fftInPlace(xRe, xIm, false);
+  const slot = blk % numIrParts;
+  const xRe = xReRing[slot];
+  const xIm = xImRing[slot];
+  xRe.fill(0);
+  xIm.fill(0);
 
-    accRe.fill(0);
-    accIm.fill(0);
-    const activeParts = Math.min(blk + 1, numIrParts);
-    for (let p = 0; p < activeParts; p += 1) {
-      const histSlot = (blk - p) % numIrParts;
-      const aRe = xReRing[histSlot];
-      const aIm = xImRing[histSlot];
-      const bRe = irReParts[p];
-      const bIm = irImParts[p];
-      for (let k = 0; k < N; k += 1) {
-        accRe[k] += aRe[k] * bRe[k] - aIm[k] * bIm[k];
-        accIm[k] += aRe[k] * bIm[k] + aIm[k] * bRe[k];
-      }
-    }
+  const base = blk * B;
+  const count = Math.min(B, totalSamples - base);
+  for (let i = 0; i < count; i += 1) {
+    xRe[i] = input[base + i];
+  }
+  fftInPlace(xRe, xIm, false);
 
-    fftInPlace(accRe, accIm, true);
-    const outEnd = Math.min(totalSamples, base + N);
-    for (let idx = base; idx < outEnd; idx += 1) {
-      out[idx] += accRe[idx - base];
+  accRe.fill(0);
+  accIm.fill(0);
+  const activeParts = Math.min(blk + 1, numIrParts);
+  for (let p = 0; p < activeParts; p += 1) {
+    const histSlot = (blk - p) % numIrParts;
+    const aRe = xReRing[histSlot];
+    const aIm = xImRing[histSlot];
+    const bRe = irReParts[p];
+    const bIm = irImParts[p];
+    for (let k = 0; k < N; k += 1) {
+      accRe[k] += aRe[k] * bRe[k] - aIm[k] * bIm[k];
+      accIm[k] += aRe[k] * bIm[k] + aIm[k] * bRe[k];
     }
   }
 
-  return out;
+  fftInPlace(accRe, accIm, true);
+  const outEnd = Math.min(totalSamples, base + N);
+  for (let idx = base; idx < outEnd; idx += 1) {
+    out[idx] += accRe[idx - base];
+  }
+}
+
+export function convolveChannel(input, ir) {
+  const convState = initConvolutionState(input, ir);
+  if (convState.empty) return convState.out;
+  for (let blk = 0; blk < convState.numInputBlocks; blk += 1) {
+    stepConvolutionBlock(convState, blk);
+  }
+  return convState.out;
+}
+
+const defaultYield = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+/**
+ * Chunked async partitioned FFT convolution yielding between <= 8-block batches
+ * so long-export main-thread macrotasks remain well below 500 ms (RT11-A2).
+ * @param {Float64Array} input
+ * @param {Float32Array} ir
+ * @param {Object} [opts]
+ * @returns {Promise<Float64Array>}
+ */
+export async function convolveChannelAsync(input, ir, opts = {}) {
+  const yieldFn = typeof opts.yieldFn === "function" ? opts.yieldFn : defaultYield;
+  const blockChunk = Number.isFinite(opts.blockChunk) && opts.blockChunk >= 1
+    ? Math.min(8, Math.floor(opts.blockChunk))
+    : 8;
+  const onProgress = typeof opts.onProgress === "function" ? opts.onProgress : null;
+
+  const convState = initConvolutionState(input, ir);
+  if (convState.empty) return convState.out;
+
+  for (let blk = 0; blk < convState.numInputBlocks; blk += 1) {
+    stepConvolutionBlock(convState, blk);
+    const doneBlocks = blk + 1;
+    if (doneBlocks < convState.numInputBlocks && doneBlocks % blockChunk === 0) {
+      if (onProgress) onProgress(doneBlocks / convState.numInputBlocks);
+      await yieldFn();
+    }
+  }
+  if (onProgress) onProgress(1);
+  return convState.out;
 }
 
 function evaluateEnvelopeGain(schedule, tLocal) {
@@ -196,48 +266,32 @@ function evaluateEnvelopeGain(schedule, tLocal) {
 }
 
 function normalizeMixSpec(eventsOrSpec, maybeOpts) {
-  if (
+  const isSpecObj =
     eventsOrSpec &&
     !Array.isArray(eventsOrSpec) &&
-    typeof eventsOrSpec === "object"
-  ) {
-    return {
-      events: Array.isArray(eventsOrSpec.events) ? eventsOrSpec.events : [],
-      durationSec: eventsOrSpec.durationSec,
-      sampleRate: eventsOrSpec.sampleRate,
-      droneLevel: eventsOrSpec.droneLevel,
-      droneBaseFreqHz: eventsOrSpec.droneBaseFreqHz,
-      masterVolume: eventsOrSpec.masterVolume,
-      wetMix: eventsOrSpec.wetMix,
-      rt60Sec: eventsOrSpec.rt60Sec,
-      fadeInSec: eventsOrSpec.fadeInSec,
-    };
-  }
+    typeof eventsOrSpec === "object";
   const opts = maybeOpts && typeof maybeOpts === "object" ? maybeOpts : {};
+  const src = isSpecObj ? eventsOrSpec : opts;
   return {
-    events: Array.isArray(eventsOrSpec) ? eventsOrSpec : [],
-    durationSec: opts.durationSec,
-    sampleRate: opts.sampleRate,
-    droneLevel: opts.droneLevel,
-    droneBaseFreqHz: opts.droneBaseFreqHz,
-    masterVolume: opts.masterVolume,
-    wetMix: opts.wetMix,
-    rt60Sec: opts.rt60Sec,
-    fadeInSec: opts.fadeInSec,
+    events: isSpecObj
+      ? (Array.isArray(eventsOrSpec.events) ? eventsOrSpec.events : [])
+      : (Array.isArray(eventsOrSpec) ? eventsOrSpec : []),
+    durationSec: src.durationSec ?? opts.durationSec,
+    sampleRate: src.sampleRate ?? opts.sampleRate,
+    droneLevel: src.droneLevel ?? opts.droneLevel,
+    droneBaseFreqHz: src.droneBaseFreqHz ?? opts.droneBaseFreqHz,
+    masterVolume: src.masterVolume ?? opts.masterVolume,
+    wetMix: src.wetMix ?? opts.wetMix,
+    rt60Sec: src.rt60Sec ?? opts.rt60Sec,
+    fadeInSec: src.fadeInSec ?? opts.fadeInSec,
+    fadeOutSec: src.fadeOutSec ?? opts.fadeOutSec,
+    yieldFn: opts.yieldFn ?? src.yieldFn,
+    onProgress: opts.onProgress ?? src.onProgress,
+    blockChunk: opts.blockChunk ?? src.blockChunk,
   };
 }
 
-/**
- * Render an offline stereo PCM mix using the exact same voice DSP kernels,
- * reverb IR convolution, sympathetic orbital drone, and <= 0.98 limiter.
- * Supports both renderOfflinePcm({ durationSec, sampleRate, events, droneLevel })
- * and renderOfflinePcm(events, opts).
- * @param {Array | Object} eventsOrSpec
- * @param {Object} [maybeOpts]
- * @returns {{ left: Float32Array, right: Float32Array, sampleRate: number, durationSec: number }}
- */
-export function renderOfflinePcm(eventsOrSpec, maybeOpts = {}) {
-  const spec = normalizeMixSpec(eventsOrSpec, maybeOpts);
+function prepareMixBuffers(spec) {
   const sampleRate =
     Number.isFinite(spec.sampleRate) && spec.sampleRate >= 8000
       ? Math.round(spec.sampleRate)
@@ -256,50 +310,52 @@ export function renderOfflinePcm(eventsOrSpec, maybeOpts = {}) {
       : maxEndSec;
 
   const totalSamples = Math.max(1, Math.round(durationSec * sampleRate));
-  const dryL = new Float64Array(totalSamples);
-  const dryR = new Float64Array(totalSamples);
+  return {
+    sampleRate,
+    durationSec,
+    totalSamples,
+    dryL: new Float64Array(totalSamples),
+    dryR: new Float64Array(totalSamples),
+  };
+}
 
-  for (let i = 0; i < spec.events.length; i += 1) {
-    const ev = spec.events[i];
-    if (!ev || !Number.isFinite(ev.timeSec) || !Number.isFinite(ev.freqHz) || ev.freqHz <= 0) {
-      continue;
-    }
-    const startIdx = Math.round(ev.timeSec * sampleRate);
-    if (startIdx < 0 || startIdx >= totalSamples) continue;
-
-    const voice = VOICE_ID_SET.has(ev.voice) ? ev.voice : "celesta";
-    const intensity = Number.isFinite(ev.intensity)
-      ? Math.max(0.05, Math.min(1.0, ev.intensity))
-      : 0.8;
-    const pan = Number.isFinite(ev.pan) ? Math.max(-1, Math.min(1, ev.pan)) : 0;
-
-    const buf = synthesizeVoiceBuffer(voice, ev.freqHz, sampleRate);
-    const bufDur = buf.length / sampleRate;
-    const schedule = buildEnvelopeSchedule(voice, 0, intensity, bufDur);
-
-    const angle = (pan + 1) * 0.25 * Math.PI;
-    const gainL = Math.cos(angle);
-    const gainR = Math.sin(angle);
-
-    const mixLen = Math.min(buf.length, totalSamples - startIdx);
-    for (let s = 0; s < mixLen; s += 1) {
-      const env = evaluateEnvelopeGain(schedule, s / sampleRate);
-      if (s > 0 && env <= 0) break;
-      const v = buf[s] * env;
-      dryL[startIdx + s] += v * gainL;
-      dryR[startIdx + s] += v * gainR;
-    }
+function mixSingleEvent(ev, dryL, dryR, sampleRate, totalSamples) {
+  if (!ev || !Number.isFinite(ev.timeSec) || !Number.isFinite(ev.freqHz) || ev.freqHz <= 0) {
+    return false;
   }
+  const startIdx = Math.round(ev.timeSec * sampleRate);
+  if (startIdx < 0 || startIdx >= totalSamples) return false;
 
+  const voice = VOICE_ID_SET.has(ev.voice) ? ev.voice : "celesta";
+  const intensity = Number.isFinite(ev.intensity)
+    ? Math.max(0.05, Math.min(1.0, ev.intensity))
+    : 0.8;
+  const pan = Number.isFinite(ev.pan) ? Math.max(-1, Math.min(1, ev.pan)) : 0;
+
+  const buf = synthesizeVoiceBuffer(voice, ev.freqHz, sampleRate);
+  const bufDur = buf.length / sampleRate;
+  const schedule = buildEnvelopeSchedule(voice, 0, intensity, bufDur);
+
+  const angle = (pan + 1) * 0.25 * Math.PI;
+  const gainL = Math.cos(angle);
+  const gainR = Math.sin(angle);
+
+  const mixLen = Math.min(buf.length, totalSamples - startIdx);
+  for (let s = 0; s < mixLen; s += 1) {
+    const env = evaluateEnvelopeGain(schedule, s / sampleRate);
+    if (s > 0 && env <= 0) break;
+    const v = buf[s] * env;
+    dryL[startIdx + s] += v * gainL;
+    dryR[startIdx + s] += v * gainR;
+  }
+  return true;
+}
+
+function finalizeMixOutput(dryL, dryR, wetL, wetR, sampleRate, durationSec, totalSamples, spec) {
   const wetMix = Number.isFinite(spec.wetMix)
     ? Math.max(0, Math.min(0.6, spec.wetMix))
     : 0.28;
   const dryMix = 1 - wetMix;
-  const rt60Sec = Number.isFinite(spec.rt60Sec) ? spec.rt60Sec : DEFAULT_RT60_SEC;
-
-  const ir = generateReverbIR(sampleRate, rt60Sec);
-  const wetL = convolveChannel(dryL, ir.left);
-  const wetR = convolveChannel(dryR, ir.right);
 
   const droneLevel = Number.isFinite(spec.droneLevel)
     ? Math.max(0, Math.min(1.0, spec.droneLevel))
@@ -311,6 +367,7 @@ export function renderOfflinePcm(eventsOrSpec, maybeOpts = {}) {
     ? Math.max(0, Math.min(1.0, spec.masterVolume))
     : 0.85;
   const fadeInSec = Number.isFinite(spec.fadeInSec) && spec.fadeInSec > 0 ? spec.fadeInSec : 0;
+  const fadeOutSec = Number.isFinite(spec.fadeOutSec) && spec.fadeOutSec > 0 ? spec.fadeOutSec : 0;
 
   const left = new Float32Array(totalSamples);
   const right = new Float32Array(totalSamples);
@@ -318,14 +375,15 @@ export function renderOfflinePcm(eventsOrSpec, maybeOpts = {}) {
   const droneFadeInSamples = Math.min(Math.floor(totalSamples * 0.25), Math.round(0.08 * sampleRate));
   const droneFadeOutSamples = Math.min(Math.floor(totalSamples * 0.25), Math.round(0.12 * sampleRate));
   const masterFadeSamples = fadeInSec > 0 ? Math.min(totalSamples, Math.round(fadeInSec * sampleRate)) : 0;
+  const fadeOutSamples = fadeOutSec > 0 ? Math.min(totalSamples, Math.round(fadeOutSec * sampleRate)) : 0;
+  const fadeOutStart = totalSamples - fadeOutSamples;
 
-  // Gentle RMS-style glue envelope matching DynamicsCompressorNode before final WaveShaper
   let envSq = 0;
   const rmsCoeff = Math.exp(-1 / (0.015 * sampleRate));
 
   const wD1 = 2 * Math.PI * droneBaseHz;
-  const wD2 = 2 * Math.PI * (droneBaseHz * 1.5); // pure fifth
-  const wD3 = 2 * Math.PI * (droneBaseHz * 2.0); // octave
+  const wD2 = 2 * Math.PI * (droneBaseHz * 1.5);
+  const wD3 = 2 * Math.PI * (droneBaseHz * 2.0);
   const wLfo = 2 * Math.PI * 0.16;
 
   for (let i = 0; i < totalSamples; i += 1) {
@@ -354,9 +412,21 @@ export function renderOfflinePcm(eventsOrSpec, maybeOpts = {}) {
     let r = (dryMix * dryR[i] + wetMix * wetR[i] + droneSample) * masterVolume;
 
     if (masterFadeSamples > 0 && i < masterFadeSamples) {
-      const mGain = i / masterFadeSamples;
+      const mGain = i === 0 ? 0 : 0.5 * (1 - Math.cos(Math.PI * (i / masterFadeSamples)));
       l *= mGain;
       r *= mGain;
+    }
+
+    if (fadeOutSamples > 0 && i >= fadeOutStart) {
+      if (i === totalSamples - 1) {
+        l = 0;
+        r = 0;
+      } else {
+        const u = (i - fadeOutStart) / Math.max(1, fadeOutSamples - 1);
+        const tailGain = 0.5 * (1 + Math.cos(Math.PI * u));
+        l *= tailGain;
+        r *= tailGain;
+      }
     }
 
     const peakInst = Math.max(Math.abs(l), Math.abs(r));
@@ -369,6 +439,101 @@ export function renderOfflinePcm(eventsOrSpec, maybeOpts = {}) {
   }
 
   return { left, right, sampleRate, durationSec };
+}
+
+/**
+ * Render an offline stereo PCM mix using the exact same voice DSP kernels,
+ * reverb IR convolution, sympathetic orbital drone, and <= 0.98 limiter.
+ * Supports both renderOfflinePcm({ durationSec, sampleRate, events, droneLevel })
+ * and renderOfflinePcm(events, opts).
+ * @param {Array | Object} eventsOrSpec
+ * @param {Object} [maybeOpts]
+ * @returns {{ left: Float32Array, right: Float32Array, sampleRate: number, durationSec: number }}
+ */
+export function renderOfflinePcm(eventsOrSpec, maybeOpts = {}) {
+  const spec = normalizeMixSpec(eventsOrSpec, maybeOpts);
+  const { sampleRate, durationSec, totalSamples, dryL, dryR } = prepareMixBuffers(spec);
+
+  let anyMixed = false;
+  for (let i = 0; i < spec.events.length; i += 1) {
+    if (mixSingleEvent(spec.events[i], dryL, dryR, sampleRate, totalSamples)) {
+      anyMixed = true;
+    }
+  }
+
+  const rt60Sec = Number.isFinite(spec.rt60Sec) ? spec.rt60Sec : DEFAULT_RT60_SEC;
+  let wetL;
+  let wetR;
+  if (anyMixed) {
+    const ir = generateReverbIR(sampleRate, rt60Sec);
+    wetL = convolveChannel(dryL, ir.left);
+    wetR = convolveChannel(dryR, ir.right);
+  } else {
+    wetL = new Float64Array(totalSamples);
+    wetR = new Float64Array(totalSamples);
+  }
+
+  return finalizeMixOutput(dryL, dryR, wetL, wetR, sampleRate, durationSec, totalSamples, spec);
+}
+
+/**
+ * Async chunked variant of renderOfflinePcm yielding periodically during event synthesis
+ * and partitioned FFT convolution to keep UI responsive during 16 s exports (RT11-A2).
+ * @param {Array | Object} eventsOrSpec
+ * @param {Object} [maybeOpts]
+ * @returns {Promise<{ left: Float32Array, right: Float32Array, sampleRate: number, durationSec: number }>}
+ */
+export async function renderOfflinePcmAsync(eventsOrSpec, maybeOpts = {}) {
+  const spec = normalizeMixSpec(eventsOrSpec, maybeOpts);
+  const yieldFn = typeof spec.yieldFn === "function" ? spec.yieldFn : defaultYield;
+  const onProgress = typeof spec.onProgress === "function" ? spec.onProgress : null;
+  const blockChunk = Number.isFinite(spec.blockChunk) && spec.blockChunk >= 1
+    ? Math.min(8, Math.floor(spec.blockChunk))
+    : 8;
+
+  const { sampleRate, durationSec, totalSamples, dryL, dryR } = prepareMixBuffers(spec);
+
+  let anyMixed = false;
+  const evCount = spec.events.length;
+  for (let i = 0; i < evCount; i += 1) {
+    if (mixSingleEvent(spec.events[i], dryL, dryR, sampleRate, totalSamples)) {
+      anyMixed = true;
+    }
+    if ((i + 1) % 6 === 0 && i + 1 < evCount) {
+      if (onProgress) onProgress(0.25 * ((i + 1) / evCount));
+      await yieldFn();
+    }
+  }
+  if (onProgress) onProgress(0.25);
+  await yieldFn();
+
+  const rt60Sec = Number.isFinite(spec.rt60Sec) ? spec.rt60Sec : DEFAULT_RT60_SEC;
+  let wetL;
+  let wetR;
+  if (anyMixed) {
+    const ir = generateReverbIR(sampleRate, rt60Sec);
+    wetL = await convolveChannelAsync(dryL, ir.left, {
+      yieldFn,
+      blockChunk,
+      onProgress: onProgress ? (p) => onProgress(0.25 + 0.30 * p) : null,
+    });
+    await yieldFn();
+    wetR = await convolveChannelAsync(dryR, ir.right, {
+      yieldFn,
+      blockChunk,
+      onProgress: onProgress ? (p) => onProgress(0.55 + 0.30 * p) : null,
+    });
+  } else {
+    wetL = new Float64Array(totalSamples);
+    wetR = new Float64Array(totalSamples);
+    await yieldFn();
+  }
+
+  if (onProgress) onProgress(0.88);
+  await yieldFn();
+  const res = finalizeMixOutput(dryL, dryR, wetL, wetR, sampleRate, durationSec, totalSamples, spec);
+  if (onProgress) onProgress(1.0);
+  return res;
 }
 
 /**
@@ -432,5 +597,16 @@ export function encodeWav16(left, right, sampleRate) {
  */
 export function renderOfflineWav(eventsOrSpec, maybeOpts = {}) {
   const { left, right, sampleRate } = renderOfflinePcm(eventsOrSpec, maybeOpts);
+  return encodeWav16(left, right, sampleRate);
+}
+
+/**
+ * Async chunked helper rendering events + options directly to a 16-bit stereo RIFF WAV Uint8Array.
+ * @param {Array | Object} eventsOrSpec
+ * @param {Object} [maybeOpts]
+ * @returns {Promise<Uint8Array>}
+ */
+export async function renderOfflineWavAsync(eventsOrSpec, maybeOpts = {}) {
+  const { left, right, sampleRate } = await renderOfflinePcmAsync(eventsOrSpec, maybeOpts);
   return encodeWav16(left, right, sampleRate);
 }

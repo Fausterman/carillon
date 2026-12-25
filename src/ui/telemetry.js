@@ -18,6 +18,31 @@ export const ALLOWED_EVENTS = Object.freeze(new Set([
   "blueprint_imported"
 ]));
 
+export const ALLOWED_EVENTS_V1_1 = Object.freeze(new Set([
+  "second_arm_toggled",
+  "second_arm_moved",
+  "dedication_set",
+  "card_opened",
+  "card_dismissed",
+  "wav_exported"
+]));
+
+export const ALL_ALLOWED_EVENTS = Object.freeze(new Set([
+  ...ALLOWED_EVENTS,
+  ...ALLOWED_EVENTS_V1_1
+]));
+
+const FORBIDDEN_TELEMETRY_KEYS = new Set([
+  "event",
+  "ts",
+  "__proto__",
+  "constructor",
+  "prototype",
+  "dedication",
+  "dedicationText",
+  "dedication_text"
+]);
+
 export function initTelemetry(target = globalThis) {
   if (!target || typeof target !== "object") return [];
   if (!Array.isArray(target.__CARILLON_EVENTS__)) {
@@ -31,7 +56,7 @@ export function recordEvent(eventName, props = {}, target = globalThis) {
   const entry = { event: String(eventName), ts: Date.now() };
   if (props && typeof props === "object") {
     for (const [k, v] of Object.entries(props)) {
-      if (k !== "event" && k !== "ts" && k !== "__proto__" && k !== "constructor" && k !== "prototype") {
+      if (!FORBIDDEN_TELEMETRY_KEYS.has(k)) {
         entry[k] = v;
       }
     }
