@@ -158,6 +158,17 @@ export const MIDNIGHT_PALETTE = Object.freeze({
   cancelMuted: token("#A8A196"),
   escapeWarn: token("#D9825B"),
 
+  // CARILLON v1.1 — Rotatable Second Meridian Arm ("Arm B") tokens (SHADER_ART_DIRECTION_V1_1 §2)
+  armB: Object.freeze({
+    needle: token("#C79D6B"),
+    aura: token("#B88A56"),
+    spark: token("#F8DFB4"),
+    handleRest: token("#D4AF6A"),
+    handleActive: token("#E8C987"),
+    handleDrag: token("#FFF0C8"),
+    handleFill: token("#0F1729")
+  }),
+
   starfieldSpectral: Object.freeze([
     token("#F4D39B"),
     token("#F3ECE0"),
@@ -287,6 +298,17 @@ export const DAYLIGHT_PALETTE = Object.freeze({
   cancelMuted: token("#5A4F43"),
   escapeWarn: token("#A6462A"),
 
+  // CARILLON v1.1 — Rotatable Second Meridian Arm ("Arm B") tokens (ZERO #8C6422 handles/text!)
+  armB: Object.freeze({
+    needle: token("#7C5124"),
+    aura: token("#9A6832"),
+    spark: token("#9A6832"),
+    handleRest: token("#6E4D16"),
+    handleActive: token("#6E4D16"),
+    handleDrag: token("#6E4D16"),
+    handleFill: token("#F4EFE4")
+  }),
+
   sunA: Object.freeze({
     limb: token("#8F6520"),
     body: token("#CE9C3E"),
@@ -412,6 +434,7 @@ export const POSTCARD_PALETTES = Object.freeze({
     apertureTicksAlpha: 0.56,
     title: "#F3ECE0",
     epigraph: "#C9C1B3",
+    dedication: "#C9C1B3",
     data: "#F3ECE0",
     colophonRule: "#D4AF6A",
     colophonRuleAlpha: 0.40,
@@ -433,6 +456,7 @@ export const POSTCARD_PALETTES = Object.freeze({
     apertureTicksAlpha: 0.72,
     title: "#1E1A16",
     epigraph: "#5A4F43",
+    dedication: "#5A4F43",
     data: "#1E1A16",
     colophonRule: "#6E4D16",
     colophonRuleAlpha: 0.40,

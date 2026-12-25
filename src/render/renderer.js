@@ -14,7 +14,8 @@
 import {
   DEFAULT_WORLD_EXTENT,
   MAX_BODIES,
-  computeDefaultHarmonicRings
+  computeDefaultHarmonicRings,
+  getMiniSkyScale
 } from "./palettes.js";
 import { createCamera, easeOutEscapement } from "./camera.js";
 import { createWebGL2Renderer } from "./webgl2.js";
@@ -24,6 +25,7 @@ import {
   renderPostcardBlob,
   renderPostcardDataUrl
 } from "./postcard.js";
+import { clampArmBAngleDeg, getArmDirection } from "../engine/meridian.js";
 
 export const SHADER_TIME_PERIOD_SEC = 1000.0;
 export const THEME_MORPH_DURATION_SEC = 0.48;
@@ -139,11 +141,14 @@ export function createRenderer(canvas, options = {}) {
       ageSec: -1,
       intensity: 0,
       isMeridian: false,
+      arm: "primary",
       bodyId: null
     };
   }
   let pulseCursor = 0;
-  let lastMeridianSlot = -1;
+  let lastMeridianSlotA = -1;
+  let lastMeridianSlotB = -1;
+  let lastSecondArmAngleDeg = 180;
   const shimmerLimiter = createShimmerLimiter();
 
   // Pre-allocated 24-slot orbital trail ring buffers (zero per-frame heap alloc!)
@@ -218,7 +223,9 @@ export function createRenderer(canvas, options = {}) {
     preview: null,
     slingOriginWorld: null,
     slingPointerWorld: null,
-    slingCancelArmed: false
+    slingCancelArmed: false,
+    armHandleStateCode: 0,
+    armSnappedDetent: null
   };
 
   function syncCanvasBackingSize(targetCanvas) {
@@ -432,13 +439,14 @@ export function createRenderer(canvas, options = {}) {
     targetPointerY = Number.isFinite(ny) ? Math.max(-1, Math.min(1, ny)) : 0;
   }
 
-  function allocatePulseSlot(worldX, worldY, intensity, bodyId, isMeridian) {
+  function allocatePulseSlot(worldX, worldY, intensity, bodyId, isMeridian, arm = "primary") {
     const slot = pulses[pulseCursor];
     slot.worldX = Number.isFinite(worldX) ? worldX : 0;
     slot.worldY = Number.isFinite(worldY) ? worldY : 0;
     slot.ageSec = 0;
     slot.intensity = Math.max(0.1, Math.min(1.0, Number.isFinite(intensity) ? intensity : 0.85));
     slot.isMeridian = isMeridian;
+    slot.arm = arm === "secondary" ? "secondary" : "primary";
     slot.bodyId = bodyId || null;
     const idx = pulseCursor;
     pulseCursor = (pulseCursor + 1) % 8;
@@ -446,31 +454,47 @@ export function createRenderer(canvas, options = {}) {
   }
 
   /**
-   * Trigger a meridian crossing shimmer & expanding brass ripple.
-   * Enforces UX_SPEC §9.3 WCAG 2.3.1 flash limiter: <= 3 new shimmer onsets per second.
-   * Excess crossings within the limit merge into the running pulse via Math.max(existing, incoming).
+   * Trigger a meridian crossing shimmer & expanding brass ripple for Arm A ("primary"/"A")
+   * or Arm B ("secondary"/"B").
+   * Enforces UX_SPEC §9.3 WCAG 2.3.1 flash limiter: <= 3 new shimmer onsets per second globally.
+   * Split per-arm slot tracking (D-V11-15 / RT-M6): intra-334ms strikes refresh ONLY the matching
+   * arm's running pulse via Math.max without clobbering the other arm's ripple!
    * Returns true if a new visual onset started, false if merged into an active pulse.
    */
-  function triggerMeridianPulse(worldX, worldY, intensity, bodyId, nowMs) {
+  function triggerMeridianPulse(worldX, worldY, intensity, bodyId, nowMs, armOrArmId = "primary") {
     const t = Number.isFinite(nowMs)
       ? nowMs
       : typeof performance !== "undefined"
         ? performance.now()
         : Date.now();
     const clampedIntensity = Math.max(0.45, Math.min(1.0, Number.isFinite(intensity) ? intensity : 0.85));
+    const arm = armOrArmId === "secondary" || armOrArmId === "B" ? "secondary" : "primary";
 
     if (!shimmerLimiter.canStartNewOnset(t)) {
-      // Refresh active running pulse via Math.max (never sum above 1.0!)
-      if (lastMeridianSlot >= 0) {
-        const running = pulses[lastMeridianSlot];
-        if (running && running.ageSec >= 0 && running.ageSec <= 1.15) {
+      // Refresh matching arm's running pulse via Math.max (never sum above 1.0, never clobber other arm!)
+      const slotIdx = arm === "secondary" ? lastMeridianSlotB : lastMeridianSlotA;
+      const maxAge = arm === "secondary" ? 1.05 : 1.15;
+      if (slotIdx >= 0) {
+        const running = pulses[slotIdx];
+        if (
+          running &&
+          running.isMeridian &&
+          running.arm === arm &&
+          running.ageSec >= 0 &&
+          running.ageSec <= maxAge
+        ) {
           running.intensity = Math.min(1.0, Math.max(running.intensity, clampedIntensity));
         }
       }
       return false;
     }
 
-    lastMeridianSlot = allocatePulseSlot(worldX, worldY, clampedIntensity, bodyId, true);
+    const allocatedIdx = allocatePulseSlot(worldX, worldY, clampedIntensity, bodyId, true, arm);
+    if (arm === "secondary") {
+      lastMeridianSlotB = allocatedIdx;
+    } else {
+      lastMeridianSlotA = allocatedIdx;
+    }
     return true;
   }
 
@@ -708,6 +732,28 @@ export function createRenderer(canvas, options = {}) {
     renderCtx.slingPointerWorld = frameState.slingPointerWorld || null;
     renderCtx.slingCancelArmed = Boolean(frameState.slingCancelArmed);
 
+    // Sync Arm B state & interactive handle state (D-V11-9, D-V11-10, D-V11-12)
+    if (snapshot && snapshot.secondArm) {
+      const rawDeg = Number.isFinite(snapshot.secondArm.angleDeg)
+        ? snapshot.secondArm.angleDeg
+        : snapshot.secondArm.thetaDeg;
+      if (Number.isFinite(rawDeg)) {
+        lastSecondArmAngleDeg = clampArmBAngleDeg(rawDeg);
+      }
+    }
+    const rawHandleState = frameState.armHandleState || "rest";
+    renderCtx.armHandleStateCode =
+      rawHandleState === "drag"
+        ? 2
+        : rawHandleState === "hover"
+          ? 1
+          : rawHandleState === "focus"
+            ? 3
+            : 0;
+    renderCtx.armSnappedDetent = Number.isFinite(frameState.armSnappedDetent)
+      ? frameState.armSnappedDetent
+      : null;
+
     if (activeType === "webgl2" && webgl2Backend) {
       const ok = webgl2Backend.render(renderCtx);
       if (!ok) {
@@ -736,6 +782,45 @@ export function createRenderer(canvas, options = {}) {
 
   function hitTestSwept(cssX, cssY, pointerType, bodies, renderPositions, nowMs) {
     return camera.hitTestSwept(cssX, cssY, pointerType, bodies, renderPositions, nowMs);
+  }
+
+  /**
+   * Compute Arm B compass ring handle center in CSS px using the live tweened camera
+   * and single-source-of-truth `getArmDirection` (D-V11-9, D-V11-10, MC-11-01(b)).
+   * @param {number} [angleDeg]
+   */
+  function getSecondArmHandleScreenPos(angleDeg) {
+    const proj = camera.getProjection();
+    const miniScale = getMiniSkyScale(proj.skyRadius);
+    const rOuterWorld = ringRadii[ringRadii.length - 1] || 3.85;
+    const rOuterCss = rOuterWorld * proj.scale;
+    const trackRadiusCss = rOuterCss + 12.0 * miniScale;
+    const resolvedDeg = Number.isFinite(angleDeg)
+      ? clampArmBAngleDeg(angleDeg)
+      : lastSecondArmAngleDeg;
+    const dir = getArmDirection(resolvedDeg);
+    return {
+      x: proj.cx + dir.dx * trackRadiusCss,
+      y: proj.cy - dir.dy * trackRadiusCss,
+      trackRadiusCss,
+      miniScale,
+      rOuterCss,
+      angleDeg: resolvedDeg
+    };
+  }
+
+  /**
+   * Geometry hit-test helper for the Arm B handle (22 CSS px touch/pen, 16 CSS px fine).
+   * @param {number} cssX
+   * @param {number} cssY
+   * @param {string} [pointerType="mouse"]
+   * @param {number} [angleDeg]
+   */
+  function hitTestSecondArmHandle(cssX, cssY, pointerType = "mouse", angleDeg) {
+    if (!Number.isFinite(cssX) || !Number.isFinite(cssY)) return false;
+    const pos = getSecondArmHandleScreenPos(angleDeg);
+    const slopCss = pointerType === "touch" || pointerType === "pen" ? 22.0 : 16.0;
+    return Math.hypot(cssX - pos.x, cssY - pos.y) <= slopCss;
   }
 
   function renderPostcardCanvas(snapshot, copyMeta) {
@@ -814,6 +899,8 @@ export function createRenderer(canvas, options = {}) {
     worldToScreen,
     getProjection,
     hitTestSwept,
+    getSecondArmHandleScreenPos,
+    hitTestSecondArmHandle,
     renderPostcardCanvas,
     renderPostcardDataUrl: renderPostcardDataUrlForApp,
     renderPostcardBlob: renderPostcardBlobForApp,

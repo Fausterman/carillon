@@ -102,3 +102,17 @@ export const BINARY_PLANET_MASS = 0.0005;
 
 export const PREDICTOR_MAX_DISPLAY_POINTS = 180;
 export const PREDICTOR_MAX_STEPS = 45000;
+
+// CARILLON v1.1 "Gift & Export" frozen constants (DECLO_RULINGS_V1_1 D-V11-4..D-V11-8)
+export const SECOND_ARM_MIN_DEG = 15;
+export const SECOND_ARM_MAX_DEG = 345;
+export const SECOND_ARM_DEFAULT_DEG = 180;
+export const ARM_DETENT_ANGLES_DEG = Object.freeze([90, 120, 180, 240, 270]);
+export const ARM_SNAP_WINDOW_DEG = 4;    // ±4° snap entry (D-V11-5)
+export const ARM_RELEASE_WINDOW_DEG = 6; // ±6° release hysteresis (D-V11-5)
+export const ARM_B_GAIN = 0.794;         // -2 dB warm echo attenuation (D-V11-8)
+export const DEDICATION_MAX_CODEPOINTS = 72;
+export const WAV_DURATION_SEC = 16.0;
+export const WAV_SAMPLE_RATE = 44100;
+export const WAV_FADE_IN_SEC = 0.05;
+export const WAV_TAIL_FADE_SEC = 1.5;

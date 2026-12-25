@@ -278,6 +278,89 @@ export const STRINGS = Object.freeze({
   "reel.beat3.close": "Your sky, saved as a postcard."
 });
 
+export const STRINGS_V1_1 = Object.freeze({
+  "arm.toggle.label": "Second Line",
+  "arm.toggle.label.aria": "Second Line",
+  "arm.toggle.tip": "Add a second line across the sky. Worlds ring when they cross it.",
+  "arm.toggle.on": "On",
+  "arm.toggle.off": "Off",
+  "arm.angle.label": "Angle",
+  "arm.angle.label.aria": "Angle of the second line",
+  "arm.angle.tip": "Where the second line sits, measured clockwise from the top",
+  "arm.angle.180.label": "180\u00b0",
+  "arm.angle.180.label.aria": "180\u00b0, straight across",
+  "arm.angle.180.tip": "Straight across from the top",
+  "arm.angle.120.label": "120\u00b0",
+  "arm.angle.120.label.aria": "120\u00b0, a third of the way round",
+  "arm.angle.120.tip": "A third of the way round",
+  "arm.angle.90.label": "90\u00b0",
+  "arm.angle.90.label.aria": "90\u00b0, a quarter of the way round",
+  "arm.angle.90.tip": "A quarter of the way round",
+  "arm.readout.value": "{degrees}\u00b0",
+  "arm.readout.value.aria": "{degrees} degrees",
+  "arm.handle.aria": "Second line angle",
+  "arm.handle.tip": "Drag to turn the second line",
+  "arm.handle.valuetext": "{degrees} degrees clockwise from the top",
+  "arm.live.on": "Second line on at {degrees} degrees.",
+  "arm.live.off": "Second line off.",
+  "arm.live.angle": "Second line at {degrees} degrees.",
+  "arm.live.detent": "Clicked into place at {degrees} degrees.",
+  "arm.live.limit": "Second line stops at {degrees} degrees, clear of the top line.",
+  "postcard.arm": "Second line at {degrees}\u00b0",
+  "ctl.share.tip_v11": "Share this sky as a link or a greeting card. Nothing is uploaded.",
+  "gift.panel.title": "Share this sky",
+  "gift.close.label": "Close",
+  "gift.close.label.aria": "Close share panel",
+  "gift.dedication.label": "Dedication",
+  "gift.dedication.label.aria": "Dedication, optional, up to {max} characters",
+  "gift.dedication.placeholder": "For Marie, Winter Solstice",
+  "gift.dedication.count": "{chars} of {max}",
+  "gift.dedication.count.aria": "{chars} of {max} characters used",
+  "gift.dedication.hint": "Shown on the greeting card and printed on the postcard. Anyone with the link can read it.",
+  "gift.dedication.cleaned": "Line breaks and hidden characters were removed.",
+  "gift.dedication.limit": "That\u2019s the limit: {max} characters.",
+  "gift.card.label": "Send as Greeting Card",
+  "gift.card.label.aria": "Send as Greeting Card",
+  "gift.card.tip": "The link opens on a card with your dedication and a Listen button.",
+  "gift.card.on": "On",
+  "gift.card.off": "Off",
+  "gift.copy.label": "Copy Link",
+  "gift.copy.label.aria": "Copy Link to this sky",
+  "gift.copy.card.aria": "Copy Link, opens as a greeting card",
+  "gift.copy.tip": "Copy the link to send",
+  "gift.toast.card_copied": "Greeting card link copied.",
+  "gift.fallback.title": "Copy this card link",
+  "gift.fallback.field": "Card link",
+  "gift.fallback.field.aria": "Card link, selected for copying",
+  "card.dialog.aria": "Greeting card. Choose how to open this sky.",
+  "card.eyebrow": "A sky, sent to you",
+  "card.fallback_line": "A small sky, wound like a clock.",
+  "card.dedication.aria": "Dedication",
+  "card.listen.label": "Listen & Open Sky",
+  "card.listen.label.aria": "Listen & Open Sky, turns the sound on",
+  "card.listen.tip": "Turns the sound on and opens the sky",
+  "card.silent.label": "Open without sound",
+  "card.footer": "Plays right here in your browser. Nothing is uploaded.",
+  "card.live.opened": "Sky opened. Sound on.",
+  "card.live.opened_silent": "Sky opened. Sound off.",
+  "wav.export.label": "Save Audio",
+  "wav.export.label.aria": "Save Audio, a 16 second sound file",
+  "wav.export.tip": "Save 16 seconds of this sky as a sound file (WAV)",
+  "wav.rendering.label": "Recording",
+  "wav.rendering.label.aria": "Recording audio, this takes a moment",
+  "wav.rendering.tip": "Recording 16 seconds. This takes a moment.",
+  "wav.progress.aria": "Recording audio, {percent} percent done",
+  "wav.silent.tip": "Nothing is ringing, so the audio would be silent",
+  "wav.toast.saved": "Audio saved: 16 seconds of your sky.",
+  "wav.toast.saved_silent": "Audio saved, but nothing was ringing, so it\u2019s silent.",
+  "wav.error": "The audio couldn\u2019t be made. Please try again.",
+  "wav.live.start": "Recording audio. This takes a few seconds.",
+  "wav.live.done": "Audio saved. Check your downloads.",
+  "wav.filename": "carillon-{slug}-16s.wav"
+});
+
+export const ALL_STRINGS = Object.freeze({ ...STRINGS, ...STRINGS_V1_1 });
+
 export const DERIVED_STRINGS = Object.freeze({});
 
 const MONTHS_EN = Object.freeze([
@@ -297,6 +380,7 @@ const MONTHS_EN = Object.freeze([
 
 export function getCopy(id) {
   if (Object.hasOwn(STRINGS, id)) return STRINGS[id];
+  if (Object.hasOwn(STRINGS_V1_1, id)) return STRINGS_V1_1[id];
   if (Object.hasOwn(DERIVED_STRINGS, id)) return DERIVED_STRINGS[id];
   return "";
 }
@@ -344,33 +428,39 @@ export function speedKeyFor(speed) {
   return "1";
 }
 
+export function formatSkyTitle(snapshot) {
+  const presetId = snapshot && snapshot.presetId ? snapshot.presetId : null;
+  const dirty = Boolean(snapshot && snapshot.dirty);
+  const worldCount = snapshot ? Number(snapshot.worldCount || 0) : 0;
+
+  if (presetId && Object.hasOwn(STRINGS, `preset.${presetId}.title`)) {
+    const presetTitle = STRINGS[`preset.${presetId}.title`];
+    return dirty
+      ? formatCopy("postcard.title.edited", { title: presetTitle })
+      : formatCopy("postcard.title.preset", { title: presetTitle });
+  }
+  if (worldCount <= 0) return STRINGS["postcard.title.shared_none"];
+  if (worldCount === 1) return STRINGS["postcard.title.shared_one"];
+  return formatCopy("postcard.title.shared_many", { n: String(worldCount) });
+}
+
 export function formatPostcardCopyMeta(snapshot, theme, dateObj = new Date()) {
   const d = dateObj instanceof Date && !Number.isNaN(dateObj.getTime()) ? dateObj : new Date();
   const presetId = snapshot && snapshot.presetId ? snapshot.presetId : null;
   const dirty = Boolean(snapshot && snapshot.dirty);
-  const worldCount = snapshot ? Number(snapshot.worldCount || 0) : 0;
   const scaleId = (snapshot && snapshot.scaleId) || "lydian";
   const scaleLabel = getCopy(`scale.${scaleId}.label`) || getCopy("scale.lydian.label");
 
-  let title;
+  const title = formatSkyTitle(snapshot);
   let epigraph = "";
   let slug = "sky";
 
   if (presetId && Object.hasOwn(STRINGS, `preset.${presetId}.title`)) {
     const presetTitle = STRINGS[`preset.${presetId}.title`];
     slug = formatSlug(presetTitle);
-    if (dirty) {
-      title = formatCopy("postcard.title.edited", { title: presetTitle });
-    } else {
-      title = formatCopy("postcard.title.preset", { title: presetTitle });
+    if (!dirty) {
       epigraph = getCopy(`preset.${presetId}.note`);
     }
-  } else if (worldCount <= 0) {
-    title = STRINGS["postcard.title.shared_none"];
-  } else if (worldCount === 1) {
-    title = STRINGS["postcard.title.shared_one"];
-  } else {
-    title = formatCopy("postcard.title.shared_many", { n: String(worldCount) });
   }
 
   const tuningLine = formatCopy("postcard.tuning", { scale: scaleLabel });
@@ -382,6 +472,11 @@ export function formatPostcardCopyMeta(snapshot, theme, dateObj = new Date()) {
   const signature = STRINGS["postcard.signature"];
   const previewAlt = formatCopy("postcard.preview.alt", { title, scale: scaleLabel });
 
+  const dedication = snapshot && typeof snapshot.dedication === "string" ? snapshot.dedication : "";
+  const arm = snapshot && snapshot.secondArm ? snapshot.secondArm : null;
+  const armDeg = arm && arm.enabled ? Math.round(Number(arm.angleDeg ?? arm.thetaDeg ?? 180)) : null;
+  const armLine = armDeg !== null && Number.isFinite(armDeg) ? formatCopy("postcard.arm", { degrees: armDeg }) : "";
+
   const yyyy = String(d.getFullYear()).padStart(4, "0");
   const mm = String(d.getMonth() + 1).padStart(2, "0");
   const dd = String(d.getDate()).padStart(2, "0");
@@ -390,6 +485,8 @@ export function formatPostcardCopyMeta(snapshot, theme, dateObj = new Date()) {
   return {
     title,
     epigraph,
+    dedication,
+    armLine,
     tuningLine,
     ratiosLine,
     dateLine,

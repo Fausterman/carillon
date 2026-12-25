@@ -17,7 +17,7 @@ import vm from "node:vm";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const MAX_BUNDLE_BYTES = 500 * 1024;
+const MAX_BUNDLE_BYTES = 750 * 1024; // v1.1 bundles pure-JS offline WAV synth + Arm B shaders + Card Veil
 const SVG_NS_URI = "http://www.w3.org/2000/svg";
 
 const REGEX_PREV_KEYWORDS = new Set([
@@ -626,7 +626,7 @@ export function transformModule(modId, source) {
     out = `${out}\n${tail}\n`;
   }
 
-  return { deps, code: compactJsPreservingTokens(out) };
+  return { deps, code: compactJsPreservingTokens(out, modId) };
 }
 
 function needsHorizontalSpace(prev, tok) {
@@ -645,32 +645,59 @@ function needsHorizontalSpace(prev, tok) {
   return false;
 }
 
-function compactGlslTemplate(rawTemplateToken) {
-  // Only compact standalone template literals whose body starts with #version 300 es
-  if (!rawTemplateToken.startsWith("`#version 300 es") && !rawTemplateToken.startsWith("`\n#version 300 es")) {
-    return rawTemplateToken;
-  }
-  const inner = rawTemplateToken.slice(1, -1);
-  // Strip /* ... */ and // ... comments (GLSL has no string literals) and trim indentation
+function compactGlslInner(inner) {
   const noBlock = inner.replace(/\/\*[\s\S]*?\*\//g, "");
   const lines = noBlock
     .split("\n")
     .map((line) => line.replace(/\/\/.*$/, "").trim())
     .filter((line) => line.length > 0);
-  if (lines.length === 0 || !lines[0].startsWith("#version 300 es")) {
-    return rawTemplateToken;
+  const out = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.startsWith("#")) {
+      out.push(`${line}\n`);
+    } else {
+      out.push(`${line}\n`);
+    }
   }
-  return "`" + lines.join("\n") + "\n`";
+  return out.join("");
 }
 
-const NO_ASI_AFTER_PUNCT = new Set([";", "{", ",", "("]);
+function compactGlslTemplate(rawTemplateToken, isShaderModule, tokType) {
+  const isVersionStart =
+    rawTemplateToken.startsWith("`#version 300 es") ||
+    rawTemplateToken.startsWith("`\n#version 300 es");
+  if (!isVersionStart && !isShaderModule) {
+    return rawTemplateToken;
+  }
+  const openDelim = rawTemplateToken[0]; // ` or }
+  const closeDelim = tokType === "template_head" ? "${" : "`";
+  const inner = rawTemplateToken.slice(1, rawTemplateToken.length - closeDelim.length);
+  const compacted = compactGlslInner(inner);
+  if (isVersionStart && !compacted.startsWith("#version 300 es")) {
+    return rawTemplateToken;
+  }
+  return openDelim + compacted + closeDelim;
+}
+
+const NO_ASI_AFTER_PUNCT = new Set([
+  ";", "{", ",", "(", "[", ".", "=", ":", "?", "&&", "||", "??", "=>",
+  "===", "!==", "==", "!=", "<=", ">=", "<", ">", "*", "%", "+=", "-=", "*=", "/=", "%="
+]);
+const NO_ASI_BEFORE_PUNCT = new Set([
+  ")", "]", "}", ",", ";", "&&", "||", "??", ":", "?"
+]);
+const RESTRICTED_ASI_KEYWORDS = new Set([
+  "return", "throw", "break", "continue", "yield", "debugger"
+]);
 
 /**
  * Strip JS comments and redundant inter-token indentation/whitespace while
  * emitting every non-comment token verbatim (safely trimming GLSL #version 300 es
- * shader comments/indentation) and preserving line breaks where ASI requires them.
+ * shader comments/indentation) and preserving line breaks wherever ASI could trigger.
  */
-export function compactJsPreservingTokens(source) {
+export function compactJsPreservingTokens(source, modId = "") {
+  const isShaderModule = typeof modId === "string" && modId.endsWith("/shaders.js");
   const tokens = tokenizeJs(source);
   const sig = tokens.filter((t) => t.type !== "comment");
   if (sig.length === 0) return "";
@@ -682,7 +709,14 @@ export function compactJsPreservingTokens(source) {
       const prev = sig[i - 1];
       const gap = source.slice(prev.end, tok.start);
       if (gap.includes("\n")) {
-        if (prev.type === "punct" && NO_ASI_AFTER_PUNCT.has(prev.value)) {
+        const prevRestricted =
+          (prev.type === "ident" && RESTRICTED_ASI_KEYWORDS.has(prev.value)) ||
+          (prev.type === "punct" && (prev.value === "++" || prev.value === "--"));
+        const safeNoNewline =
+          !prevRestricted &&
+          ((prev.type === "punct" && NO_ASI_AFTER_PUNCT.has(prev.value)) ||
+            (tok.type === "punct" && NO_ASI_BEFORE_PUNCT.has(tok.value)));
+        if (safeNoNewline) {
           if (needsHorizontalSpace(prev, tok)) parts.push(" ");
         } else {
           parts.push("\n");
@@ -692,7 +726,11 @@ export function compactJsPreservingTokens(source) {
       }
     }
     const raw = source.slice(tok.start, tok.end);
-    parts.push(tok.type === "template" ? compactGlslTemplate(raw) : raw);
+    parts.push(
+      tok.type === "template" || tok.type === "template_head"
+        ? compactGlslTemplate(raw, isShaderModule, tok.type)
+        : raw
+    );
   }
   return parts.join("");
 }

@@ -12,7 +12,7 @@ CARILLON is a zero-dependency, zero-network interactive astronomical instrument 
 
 - **Live on Netlify (Desktop & iPhone Safari):** [https://carillon-sky.netlify.app/](https://carillon-sky.netlify.app/)
 - **Live on GitHub Pages:** [https://fausterman.github.io/carillon/](https://fausterman.github.io/carillon/)
-- **Offline Single-File Bundle (Zero Setup):** Open [`dist/carillon.html`](./dist/carillon.html) directly in Chrome or Safari (`~490 KiB`, self-contained classic script bundle, zero external network requests).
+- **Offline Single-File Bundle (Zero Setup):** Open [`dist/carillon.html`](./dist/carillon.html) directly in Chrome or Safari (`~587 KiB`, self-contained classic script bundle, zero external network requests).
 - **Local Observatory Server:**
   ```bash
   node serve.mjs
@@ -38,20 +38,30 @@ CARILLON is a zero-dependency, zero-network interactive astronomical instrument 
 - `R` — Reverse time
 - `A` — Add a world into an open orbital gap
 - `C` — Hide / Show controls (Contemplation Mode)
+- `E` — Turn Second Line on / off
+- `[` / `]` — Turn Second Line by `15°` (`Shift+[` / `Shift+]` for `1°` fine steps)
 - `←` / `→` + `Enter` (canvas focused) — Cycle worlds & open Inspector
-- `Escape` — Cancel sling, close active layer, or exit Contemplation Mode
+- `Escape` — Cancel sling or handle drag, close active layer, or exit Contemplation Mode
+
+---
+
+## What's New in v1.1 — Gift & Export
+
+- **Second Line (`E`, `[` / `]`):** Optional rotatable second brass chime line (`15°–345°` clockwise from 12 o'clock, magnetic detents at `90°`, `120°`, `180°`, `240°`, `270°`, `-2 dB` answering velocity) inside the Scale menu (Wide) / More sheet (Compact) plus a direct outer-ring drag handle — rendered across WebGL2, Canvas 2D fallback, and the `1600×1000` Postcard plate while keeping at-rest open-sky space unchanged (`>= 89%`).
+- **Playable Greeting Cards & Dedications (`?card=1#sky=...`):** Optional plain-text dedication (up to `72` sanitized Unicode code points, zero `innerHTML`) inside **Share Sky** that engraves onto exported `1600×1000` Postcards and powers shareable **Send as Greeting Card** links with 1-tap **Listen & Open Sky** audio unlock (including iOS Safari). Fully backward-compatible with all v1.0 `#sky=` links.
+- **Save Audio (`16s` Stereo WAV):** Deterministic offline 1-tap export (`44.1 kHz`, 16-bit stereo RIFF PCM `.wav`, `50 ms` fade-in + `1.5 s` cosine reverb tail fade-out, `<= 0.98` brick-wall limiter) synthesized from an isolated headless clone of the current sky without interrupting live playback or making network requests.
 
 ---
 
 ## Architecture & Verification
 
-- **Physics (`src/engine/*`):** Float64 symplectic Velocity-Verlet N-body gravity + Keplerian clockwork + hardened `16 KB` URL-hash / JSON blueprint codec.
+- **Physics (`src/engine/*`):** Float64 symplectic Velocity-Verlet N-body gravity + Keplerian clockwork + generalized Second Line crossing + hardened `16 KB` URL-hash / JSON blueprint codec.
 - **Renderer (`src/render/*`):** GLSL ES `3.00 es` WebGL2 observatory + Canvas 2D fallback + native `1600×1000` engraved Postcard plate exporter.
-- **Synthesizer (`src/audio/*`):** Pure-JS Jaffe–Smith Karplus-Strong Harp (`<= 0.46 cents` accuracy), modal Brass Bell, Celesta, Glass Bowl, procedural stereo hall IR reverb, separate orbital drone bus, brick-wall true-peak limiter (`<= 0.98`), and offline WAV renderer.
-- **Interface (`index.html`, `styles.css`, `src/ui/*`, `src/app.js`):** Zero `innerHTML`, strict CSP, WCAG 2.2 AA contrast across both Midnight Observatory and Daylight Atelier themes, and iOS Safari `playback` AudioSession + safe-area inset support.
+- **Synthesizer (`src/audio/*`):** Pure-JS Jaffe–Smith Karplus-Strong Harp (`<= 0.46 cents` accuracy), modal Brass Bell, Celesta, Glass Bowl, procedural stereo hall IR reverb, separate orbital drone bus, brick-wall true-peak limiter (`<= 0.98`), and async chunked 16s stereo WAV exporter.
+- **Interface (`index.html`, `styles.css`, `src/ui/*`, `src/app.js`):** Zero `innerHTML`, strict CSP, WCAG 2.2 AA contrast across both Midnight Observatory and Daylight Atelier themes, Playable Greeting Card veil, and iOS Safari `playback` AudioSession + safe-area inset support.
 
 ```bash
-# Run full unit & integration test suite (74 tests, zero external deps)
+# Run full unit & integration test suite (105 tests, zero external deps)
 node --test tests/*.test.mjs
 
 # Rebuild standalone single-file dist/carillon.html

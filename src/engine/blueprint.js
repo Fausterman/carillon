@@ -28,6 +28,9 @@ import {
   Q_MIN_DEFAULT,
   DEFAULT_EPS,
   MASS_MAX,
+  SECOND_ARM_MIN_DEG,
+  SECOND_ARM_MAX_DEG,
+  DEDICATION_MAX_CODEPOINTS,
 } from "./constants.js";
 import { cartesianToElements } from "./math.js";
 
@@ -46,7 +49,11 @@ const ROOT_ALLOWED_KEYS = new Set([
   "eps",
   "G",
   "bodies",
+  "secondArm",
+  "dedication",
 ]);
+
+const SECOND_ARM_ALLOWED_KEYS = new Set(["enabled", "angleDeg"]);
 
 const BODY_ALLOWED_KEYS = new Set([
   "id",
@@ -77,6 +84,11 @@ const SAFE_ID_RE = /^[A-Za-z0-9_\-]{1,32}$/;
 // Control characters (\p{Cc}) + bidi isolate/override controls (U+202A-202E, U+2066-2069, U+200E-200F, U+061C)
 const UNSAFE_TITLE_CHAR_RE = /[\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069<>]/u;
 const STRIP_TITLE_CHAR_RE = /[\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu;
+// v1.1 Unified Dedication Sanitizer regexes (D-V11-11, QA_PLAN_V1_1 §6.2)
+const DEDICATION_WS_COLLAPSE_RE = /[\r\n\t\v\f\u0085\u2028\u2029]+/g;
+const DEDICATION_STRIP_RE = /[\u0000-\u001F\u007F-\u009F\u00AD\u061C\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
+const DEDICATION_LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+const DEDICATION_SPACE_RUN_RE = / {2,}/g;
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -136,6 +148,44 @@ export function sanitizeTitle(rawTitle, maxCodePoints = MAX_TITLE_CODEPOINTS) {
   const cleaned = rawTitle.replace(STRIP_TITLE_CHAR_RE, "").trim();
   const points = Array.from(cleaned);
   return points.length > maxCodePoints ? points.slice(0, maxCodePoints).join("") : cleaned;
+}
+
+/**
+ * Single shared dedication sanitizer (D-V11-11, RT11-S1, QA_PLAN_V1_1 §6.2).
+ * Returns cleaned string + metadata flags for UI paste-cleaned feedback.
+ */
+export function sanitizeDedicationWithMeta(raw, maxCodePoints = DEDICATION_MAX_CODEPOINTS) {
+  if (typeof raw !== "string") {
+    return { value: "", removedChars: false, truncated: false };
+  }
+  const safeMax =
+    typeof maxCodePoints === "number" && Number.isFinite(maxCodePoints) && maxCodePoints >= 0
+      ? Math.floor(maxCodePoints)
+      : DEDICATION_MAX_CODEPOINTS;
+
+  // Replace lone UTF-16 surrogates first so output.isWellFormed() === true (HD-18)
+  const wellFormed = raw.replace(DEDICATION_LONE_SURROGATE_RE, "");
+  const hadLoneSurrogate = wellFormed.length !== raw.length;
+
+  // Collapse whitespace/newlines/tabs/LS/PS/NEL to single ASCII space BEFORE stripping controls (HD-06a..d)
+  const wsCollapsed = wellFormed.replace(DEDICATION_WS_COLLAPSE_RE, " ");
+  const stripped = wsCollapsed.replace(DEDICATION_STRIP_RE, "");
+  const hadRemovedControl = stripped.length !== wsCollapsed.length || hadLoneSurrogate || /[\r\n\t\v\f\u0085\u2028\u2029]/.test(wellFormed);
+
+  const normalized = stripped.replace(DEDICATION_SPACE_RUN_RE, " ").trim();
+  const cps = Array.from(normalized);
+  const truncated = cps.length > safeMax;
+  const value = truncated ? cps.slice(0, safeMax).join("").trim() : normalized;
+
+  return {
+    value,
+    removedChars: hadRemovedControl,
+    truncated,
+  };
+}
+
+export function sanitizeDedication(raw, maxCodePoints = DEDICATION_MAX_CODEPOINTS) {
+  return sanitizeDedicationWithMeta(raw, maxCodePoints).value;
 }
 
 function validateStrictTitle(rawTitle) {
@@ -219,6 +269,31 @@ export function encodeBlueprint(stateSnapshot, meta = {}) {
     G: Number.isFinite(stateSnapshot.G) ? stateSnapshot.G : 1.0,
     bodies: bodiesPayload,
   };
+
+  // v1.1 byte-identical v1.0 encode invariant (TC-11.1.3 / HB-12):
+  // Omit secondArm when off/absent; omit dedication when empty!
+  const arm = stateSnapshot.secondArm;
+  if (
+    arm &&
+    arm.enabled === true &&
+    typeof arm.angleDeg === "number" &&
+    Number.isFinite(arm.angleDeg)
+  ) {
+    root.secondArm = {
+      enabled: true,
+      angleDeg: Math.max(SECOND_ARM_MIN_DEG, Math.min(SECOND_ARM_MAX_DEG, arm.angleDeg)),
+    };
+  }
+  const rawDedication =
+    meta && typeof meta.dedication === "string"
+      ? meta.dedication
+      : typeof stateSnapshot.dedication === "string"
+        ? stateSnapshot.dedication
+        : "";
+  const cleanDedication = sanitizeDedication(rawDedication);
+  if (cleanDedication.length > 0) {
+    root.dedication = cleanDedication;
+  }
 
   const json = JSON.stringify(root);
   const bytes = utf8Encoder.encode(json);
@@ -535,6 +610,39 @@ export function decodeBlueprint(raw, opts = {}) {
     }
   }
 
+  // Optional v1.1 secondArm validation (D-V11-4, D-V11-10, HB-01..HB-07)
+  let secondArm = null;
+  if (Object.hasOwn(parsed, "secondArm") && parsed.secondArm !== null) {
+    const rawArm = parsed.secondArm;
+    if (!isPlainObject(rawArm)) {
+      return { ok: false, reason: "invalid_primitive" };
+    }
+    const armKeyCheck = checkForbiddenAndUnknownKeys(rawArm, SECOND_ARM_ALLOWED_KEYS);
+    if (!armKeyCheck.ok) return armKeyCheck;
+    if (!Object.hasOwn(rawArm, "enabled") || typeof rawArm.enabled !== "boolean") {
+      return { ok: false, reason: "invalid_primitive" };
+    }
+    if (!Object.hasOwn(rawArm, "angleDeg") || typeof rawArm.angleDeg !== "number") {
+      return { ok: false, reason: "invalid_primitive" };
+    }
+    if (!Number.isFinite(rawArm.angleDeg)) {
+      return { ok: false, reason: "non_finite" };
+    }
+    if (rawArm.angleDeg < SECOND_ARM_MIN_DEG || rawArm.angleDeg > SECOND_ARM_MAX_DEG) {
+      return { ok: false, reason: "out_of_range" };
+    }
+    secondArm = { enabled: rawArm.enabled, angleDeg: rawArm.angleDeg };
+  }
+
+  // Optional v1.1 dedication validation & unified sanitization (D-V11-4, D-V11-11, HD-01..HD-21)
+  let dedication = "";
+  if (Object.hasOwn(parsed, "dedication") && parsed.dedication !== null) {
+    if (typeof parsed.dedication !== "string") {
+      return { ok: false, reason: "invalid_primitive" };
+    }
+    dedication = sanitizeDedication(parsed.dedication);
+  }
+
   // Figure-8 OR 0-star custom blueprint cannot load in clockwork mode (D-3, RT-P8)
   const resolvedMode = presetId === "figure8_waltz" || stars.length === 0 ? "gravity" : physicsMode;
 
@@ -555,6 +663,8 @@ export function decodeBlueprint(raw, opts = {}) {
       eps,
       G,
       bodies: cleanBodies,
+      secondArm,
+      dedication,
     },
   };
 }

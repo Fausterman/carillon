@@ -47,13 +47,15 @@ import {
 import { SHADER_SOURCES } from "../src/render/shaders.js";
 import {
   POSTCARD_BASELINES,
+  POSTCARD_DEDICATION_MAX_WIDTH,
   POSTCARD_HEIGHT,
   POSTCARD_SKY_RECT,
   POSTCARD_WIDTH,
   computePostcardProjection,
   flipRgbaRowsVertically,
   renderPostcardPlate,
-  sanitizePostcardText
+  sanitizePostcardText,
+  truncateCanvasTextWithEllipsis
 } from "../src/render/postcard.js";
 import {
   MAX_SHIMMERS_PER_SEC,
@@ -62,6 +64,7 @@ import {
   createShimmerLimiter,
   wrapShaderTime
 } from "../src/render/renderer.js";
+import { getArmDirection } from "../src/engine/meridian.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RENDER_DIR = path.resolve(__dirname, "../src/render");
@@ -69,6 +72,12 @@ const RENDER_DIR = path.resolve(__dirname, "../src/render");
 // ---------------------------------------------------------------------------
 // Mock Canvas 2D & Mock WebGL2 Factories (Zero Browser Globals Needed)
 // ---------------------------------------------------------------------------
+
+const MOCK_GRADIENT_PROTO = Object.freeze({
+  addColorStop(offset, color) {
+    this.stops.push([offset, color]);
+  }
+});
 
 function createMockCanvas2D(width = 1440, height = 900, opts = {}) {
   const ops = [];
@@ -188,11 +197,13 @@ function createMockCanvas2D(width = 1440, height = 900, opts = {}) {
     setLineDash(arr) {
       ops.push({ op: "setLineDash", arr: [...arr] });
     },
-    createRadialGradient() {
-      return { addColorStop() {} };
+    createRadialGradient(x0, y0, r0, x1, y1, r1) {
+      const stops = [];
+      return Object.assign(Object.create(MOCK_GRADIENT_PROTO), { kind: "radial", args: [x0, y0, r0, x1, y1, r1], stops });
     },
-    createLinearGradient() {
-      return { addColorStop() {} };
+    createLinearGradient(x0, y0, x1, y1) {
+      const stops = [];
+      return Object.assign(Object.create(MOCK_GRADIENT_PROTO), { kind: "linear", args: [x0, y0, x1, y1], stops });
     },
     createImageData(w, h) {
       return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
@@ -316,11 +327,17 @@ function createMockWebGL2Context() {
     uniform1i(loc, v) {
       if (loc) recordedUniforms.push({ name: loc.name, value: v });
     },
-    uniform2f() {},
+    uniform2f(loc, x, y) {
+      if (loc) recordedUniforms.push({ name: loc.name, value: [x, y] });
+    },
     uniform3f() {},
-    uniform1fv() {},
+    uniform1fv(loc, arr) {
+      if (loc) recordedUniforms.push({ name: loc.name, value: Array.from(arr) });
+    },
     uniform2fv() {},
-    uniform4fv() {},
+    uniform4fv(loc, arr) {
+      if (loc) recordedUniforms.push({ name: loc.name, value: Array.from(arr) });
+    },
     drawArrays() {
       if (!lost) drawCount += 1;
     }
@@ -1103,7 +1120,7 @@ test("renderer: 480ms theme morph, 40% muted/soloed trail dim (R2), 2.52*R ringe
 // 7. Static Bundler & Security Hygiene Scan on src/render/*.js
 // ---------------------------------------------------------------------------
 
-test("hygiene: named exports only, zero innerHTML/eval/external URLs/cross-module imports in src/render/*", () => {
+test("hygiene: named exports only, zero innerHTML/eval/external URLs/unauthorized cross-module imports in src/render/*", () => {
   const files = fs.readdirSync(RENDER_DIR).filter((f) => f.endsWith(".js")).sort();
   assert.deepEqual(files, [
     "camera.js",
@@ -1125,9 +1142,15 @@ test("hygiene: named exports only, zero innerHTML/eval/external URLs/cross-modul
     /\bdocument\.write\b/,
     /\beval\s*\(/,
     /\bnew\s+Function\b/,
-    /https?:\/\//i,
-    /from\s+["']\.\.\// // strictly zero imports outside src/render/
+    /https?:\/\//i
   ];
+
+  // Frozen v1.1 DAG permits ONLY two pure zero-DOM engine helpers (TECH_PLAN_V1_1 §1, MC-11-01(b), MC-11-12(c))
+  const allowedParentImports = new Set([
+    "../engine/meridian.js",
+    "../engine/blueprint.js"
+  ]);
+  const parentImportRe = /from\s+["'](\.\.[^"']+)["']/g;
 
   for (const file of files) {
     const src = fs.readFileSync(path.join(RENDER_DIR, file), "utf8");
@@ -1138,5 +1161,391 @@ test("hygiene: named exports only, zero innerHTML/eval/external URLs/cross-modul
         `Forbidden pattern ${re} matched in src/render/${file}`
       );
     }
+    for (const match of src.matchAll(parentImportRe)) {
+      assert.ok(
+        allowedParentImports.has(match[1]),
+        `Unauthorized cross-module import "${match[1]}" in src/render/${file}`
+      );
+    }
   }
+
+  // TC-11.2.16 / MC-11-01(b): WebGL2, Canvas 2D, and Renderer MUST import getArmDirection
+  // and NEVER re-derive local Math.sin/Math.cos(theta) for Arm B!
+  for (const armFile of ["webgl2.js", "canvas2d.js", "renderer.js"]) {
+    const src = fs.readFileSync(path.join(RENDER_DIR, armFile), "utf8");
+    assert.ok(
+      src.includes("getArmDirection") && src.includes("../engine/meridian.js"),
+      `src/render/${armFile} must import getArmDirection from ../engine/meridian.js`
+    );
+    assert.equal(
+      /Math\.(?:sin|cos)\s*\([^)]*(?:arm|theta)/i.test(src),
+      false,
+      `src/render/${armFile} must NOT locally compute Math.sin/cos for Arm B`
+    );
+  }
+  // MC-11-12(c): postcard.js MUST import sanitizeDedication from ../engine/blueprint.js with no private regex sanitizer
+  const postcardSrc = fs.readFileSync(path.join(RENDER_DIR, "postcard.js"), "utf8");
+  assert.ok(postcardSrc.includes("sanitizeDedication") && postcardSrc.includes("../engine/blueprint.js"));
+  assert.equal(/UNSAFE_TEXT_RE/.test(postcardSrc), false, "postcard.js must not keep a private weaker sanitizer regex");
+});
+
+// ---------------------------------------------------------------------------
+// 8. CARILLON v1.1 — Palettes, Arm B Rendering, Split Pulse Slots & Postcard
+// ---------------------------------------------------------------------------
+
+test("v1.1 palettes: Arm B & Postcard dedication tokens pass WCAG 2.2 AA with zero #8C6422", () => {
+  const mnArm = MIDNIGHT_PALETTE.armB;
+  const dlArm = DAYLIGHT_PALETTE.armB;
+
+  assert.equal(mnArm.needle.hex, "#C79D6B");
+  assert.equal(mnArm.aura.hex, "#B88A56");
+  assert.equal(mnArm.spark.hex, "#F8DFB4");
+  assert.equal(mnArm.handleRest.hex, "#D4AF6A");
+  assert.equal(mnArm.handleActive.hex, "#E8C987");
+  assert.equal(mnArm.handleDrag.hex, "#FFF0C8");
+  assert.equal(mnArm.handleFill.hex, "#0F1729");
+
+  assert.equal(dlArm.needle.hex, "#7C5124");
+  assert.equal(dlArm.aura.hex, "#9A6832");
+  assert.equal(dlArm.spark.hex, "#9A6832");
+  assert.equal(dlArm.handleRest.hex, "#6E4D16");
+  assert.equal(dlArm.handleActive.hex, "#6E4D16");
+  assert.equal(dlArm.handleDrag.hex, "#6E4D16");
+  assert.equal(dlArm.handleFill.hex, "#F4EFE4");
+
+  assert.equal(POSTCARD_PALETTES.midnight.dedication, "#C9C1B3");
+  assert.equal(POSTCARD_PALETTES.daylight.dedication, "#5A4F43");
+
+  // ZERO #8C6422 anywhere in Daylight Arm B or Daylight Postcard dedication
+  const dlChecks = [
+    dlArm.needle.hex,
+    dlArm.aura.hex,
+    dlArm.spark.hex,
+    dlArm.handleRest.hex,
+    dlArm.handleActive.hex,
+    dlArm.handleDrag.hex,
+    POSTCARD_PALETTES.daylight.dedication
+  ];
+  for (const hex of dlChecks) {
+    assert.ok(!DAYLIGHT_TEXT_BANNED_HEXES.includes(hex.toUpperCase()), `Banned hex ${hex} must not appear in Daylight v1.1`);
+  }
+
+  // Verified WCAG 2.2 AA contrasts
+  assert.ok(contrastRatio(mnArm.needle.hex, "#0F1729") >= 7.0);
+  assert.ok(contrastRatio(mnArm.handleRest.hex, "#0F1729") >= 8.5);
+  assert.ok(contrastRatio(dlArm.needle.hex, "#EBE3D2") >= 5.3);
+  assert.ok(contrastRatio(dlArm.handleRest.hex, "#E2D8C3") >= 5.4);
+  assert.ok(contrastRatio(POSTCARD_PALETTES.midnight.dedication, "#070B14") >= 11.0);
+  assert.ok(contrastRatio(POSTCARD_PALETTES.daylight.dedication, "#EBE3D2") >= 6.2);
+});
+
+test("v1.1 handle bridge: getSecondArmHandleScreenPos & hitTestSecondArmHandle match getArmDirection & live camera", () => {
+  const canvas = createMockCanvas2D(1440, 900, { webgl2: null });
+  const r = createRenderer(canvas, {
+    theme: "midnight",
+    forceCanvas2d: true,
+    createOffscreenCanvas: (w, h) => createMockCanvas2D(w, h)
+  });
+
+  const proj = r.getProjection();
+  const rOuterCss = computeDefaultHarmonicRings()[7] * proj.scale;
+  const expectedTrack = rOuterCss + 12.0;
+
+  // Verify 90°, 120°, 180°, 240°, 270° match getArmDirection exactly (< 1e-9)
+  for (const deg of [90, 120, 180, 240, 270]) {
+    const dir = getArmDirection(deg);
+    const pos = r.getSecondArmHandleScreenPos(deg);
+    assert.ok(Math.abs(pos.trackRadiusCss - expectedTrack) < 1e-9);
+    assert.ok(Math.abs(pos.x - (proj.cx + dir.dx * expectedTrack)) < 1e-9);
+    assert.ok(Math.abs(pos.y - (proj.cy - dir.dy * expectedTrack)) < 1e-9);
+    assert.equal(pos.miniScale, 1.0);
+  }
+
+  // 90° is strictly on +x side (right of center), 270° strictly on -x side (left of center)
+  assert.ok(r.getSecondArmHandleScreenPos(90).x > proj.cx + 200);
+  assert.ok(r.getSecondArmHandleScreenPos(270).x < proj.cx - 200);
+  assert.ok(r.getSecondArmHandleScreenPos(180).y > proj.cy + 200);
+
+  // Out-of-range angle clamps to [15°, 345°]
+  assert.equal(r.getSecondArmHandleScreenPos(0).angleDeg, 15);
+  assert.equal(r.getSecondArmHandleScreenPos(359).angleDeg, 345);
+
+  // Syncs from snapshot.secondArm when called with no angle argument
+  const snap120 = createSampleSnapshot({ secondArm: { enabled: true, angleDeg: 120 } });
+  r.render({ snapshot: snap120, dtSec: 0.016, elapsedSec: 0.1, nowMs: 100 });
+  const posNoArg = r.getSecondArmHandleScreenPos();
+  assert.equal(posNoArg.angleDeg, 120);
+
+  // Inspector recentering shifts handle position identically to camera
+  r.setSkyOffset(548, null, null, 0);
+  r.render({ snapshot: snap120, dtSec: 0.016, elapsedSec: 0.12, nowMs: 120 });
+  const posShifted = r.getSecondArmHandleScreenPos(180);
+  assert.ok(Math.abs(posShifted.x - 548) < 1e-6);
+
+  // Hit-test slop: 22px touch / 16px fine mouse
+  const h90 = r.getSecondArmHandleScreenPos(90);
+  assert.equal(r.hitTestSecondArmHandle(h90.x + 15, h90.y, "mouse", 90), true);
+  assert.equal(r.hitTestSecondArmHandle(h90.x + 18, h90.y, "mouse", 90), false);
+  assert.equal(r.hitTestSecondArmHandle(h90.x + 21, h90.y, "touch", 90), true);
+  assert.equal(r.hitTestSecondArmHandle(h90.x + 25, h90.y, "touch", 90), false);
+
+  r.dispose();
+});
+
+test("v1.1 Arm B render parity (WebGL2 & Canvas 2D), direction at 90°/270°, D-V11-12 zero canvas focus ring & D-V11-15 rest alpha", () => {
+  // Shader invariants: D-V11-12 (no u_armBFocusRing) & D-V11-15 (0.54 MN / 0.58 DL rest alpha)
+  const skyFrag = SHADER_SOURCES.SKY_ASTROLABE_MERIDIAN_FRAG;
+  assert.equal(skyFrag.includes("u_armBFocusRing"), false, "D-V11-12: DOM CSS owns focus ring; zero u_armBFocusRing in GLSL");
+  assert.ok(skyFrag.includes("u_armBDir") && skyFrag.includes("u_armBPerp"), "GLSL consumes getArmDirection vectors directly");
+  assert.ok(skyFrag.includes("0.54") && skyFrag.includes("0.58"), "D-V11-15: Arm B rest needle alpha 0.54 MN / 0.58 DL");
+
+  // 1. WebGL2 uniform checks (off, 90°, 270°, handle states)
+  const gl = createMockWebGL2Context();
+  const glCanvas = createMockCanvas2D(1440, 900, { webgl2: gl });
+  const rGl = createRenderer(glCanvas, {
+    theme: "midnight",
+    createOffscreenCanvas: (w, h) => createMockCanvas2D(w, h)
+  });
+
+  // Arm off -> u_armBEnabled == 0
+  gl.clearRecordedUniforms();
+  rGl.render({ snapshot: createSampleSnapshot(), dtSec: 0.016, elapsedSec: 0.1, nowMs: 100 });
+  const offEnabled = gl.getRecordedUniforms().find((u) => u.name === "u_armBEnabled");
+  assert.equal(offEnabled.value, 0);
+
+  // Arm at 90° (+x) + focus state -> u_armBDir == [1, 0], u_armBHandleState == 3
+  gl.clearRecordedUniforms();
+  rGl.render({
+    snapshot: createSampleSnapshot({ secondArm: { enabled: true, angleDeg: 90 } }),
+    dtSec: 0.016,
+    elapsedSec: 0.12,
+    nowMs: 120,
+    armHandleState: "focus",
+    armSnappedDetent: 90
+  });
+  const u90 = gl.getRecordedUniforms();
+  assert.equal(u90.find((u) => u.name === "u_armBEnabled").value, 1);
+  const dir90 = u90.find((u) => u.name === "u_armBDir").value;
+  assert.ok(Math.abs(dir90[0] - 1) < 1e-6 && Math.abs(dir90[1]) < 1e-6, "90° points along +x");
+  assert.equal(u90.find((u) => u.name === "u_armBHandleState").value, 3);
+  assert.equal(u90.find((u) => u.name === "u_armBSnappedDeg").value, 90);
+
+  // Arm at 270° (-x) + drag state -> u_armBDir == [-1, 0], u_armBHandleState == 2
+  gl.clearRecordedUniforms();
+  rGl.render({
+    snapshot: createSampleSnapshot({ secondArm: { enabled: true, angleDeg: 270 } }),
+    dtSec: 0.016,
+    elapsedSec: 0.14,
+    nowMs: 140,
+    armHandleState: "drag",
+    armSnappedDetent: 270
+  });
+  const u270 = gl.getRecordedUniforms();
+  const dir270 = u270.find((u) => u.name === "u_armBDir").value;
+  assert.ok(Math.abs(dir270[0] + 1) < 1e-6 && Math.abs(dir270[1]) < 1e-6, "270° points along -x");
+  assert.equal(u270.find((u) => u.name === "u_armBHandleState").value, 2);
+  rGl.dispose();
+
+  // 2. Canvas 2D direction parity at 90° (+x) & 270° (-x), and ZERO canvas focus ring on "focus"
+  const c2d = createMockCanvas2D(1440, 900, { webgl2: null });
+  const r2d = createRenderer(c2d, {
+    theme: "daylight",
+    forceCanvas2d: true,
+    createOffscreenCanvas: (w, h) => createMockCanvas2D(w, h)
+  });
+
+  // Render at 90° rest
+  c2d.ops.length = 0;
+  r2d.render({
+    snapshot: createSampleSnapshot({ secondArm: { enabled: true, angleDeg: 90 } }),
+    dtSec: 0.016,
+    elapsedSec: 0.2,
+    nowMs: 200,
+    armHandleState: "rest"
+  });
+  const handle90 = r2d.getSecondArmHandleScreenPos(90);
+  const handleArc90 = c2d.ops.find(
+    (o) => o.op === "arc" && Math.abs(o.x - handle90.x) < 0.5 && Math.abs(o.y - handle90.y) < 0.5 && Math.abs(o.r - 6.5) < 0.1
+  );
+  assert.ok(handleArc90, "Canvas 2D painted Arm B 6.5px rest compass ring handle at +x (90°)");
+  const oppositeHandle270 = r2d.getSecondArmHandleScreenPos(270);
+  const ghostArc270 = c2d.ops.find(
+    (o) => o.op === "arc" && Math.abs(o.x - oppositeHandle270.x) < 0.5 && Math.abs(o.y - oppositeHandle270.y) < 0.5 && o.r >= 5
+  );
+  assert.equal(ghostArc270, undefined, "Zero handle drawn on opposite (-x) side at 90°");
+
+  // Render at 270° focus -> handle lifts to 7.5px, ZERO 11.0px hover halo / 11.5px focus ring!
+  c2d.ops.length = 0;
+  r2d.render({
+    snapshot: createSampleSnapshot({ secondArm: { enabled: true, angleDeg: 270 } }),
+    dtSec: 0.016,
+    elapsedSec: 0.22,
+    nowMs: 220,
+    armHandleState: "focus"
+  });
+  const handle270 = r2d.getSecondArmHandleScreenPos(270);
+  const focusHandleArc = c2d.ops.find(
+    (o) => o.op === "arc" && Math.abs(o.x - handle270.x) < 0.5 && Math.abs(o.y - handle270.y) < 0.5 && Math.abs(o.r - 7.5) < 0.1
+  );
+  assert.ok(focusHandleArc, "Canvas 2D painted Arm B handle at -x (270°)");
+  const dupFocusOrHaloRing = c2d.ops.find(
+    (o) => o.op === "arc" && Math.abs(o.x - handle270.x) < 0.5 && Math.abs(o.y - handle270.y) < 0.5 && o.r >= 10.5
+  );
+  assert.equal(dupFocusOrHaloRing, undefined, "D-V11-12: Zero duplicate canvas focus ring drawn during focus state");
+  r2d.dispose();
+});
+
+test("v1.1 split pulse slots (RT11-R1 / RT-M6): Arm A & Arm B refresh independently behind global <= 3/s limiter", () => {
+  const gl = createMockWebGL2Context();
+  const canvas = createMockCanvas2D(1440, 900, { webgl2: gl });
+  const r = createRenderer(canvas, {
+    theme: "midnight",
+    createOffscreenCanvas: (w, h) => createMockCanvas2D(w, h)
+  });
+
+  const snap = createSampleSnapshot({ secondArm: { enabled: true, angleDeg: 120 } });
+
+  // 1. Arm A onset at t=1000ms (intensity 0.55)
+  assert.equal(r.triggerMeridianPulse(0, 1.5, 0.55, "b-1", 1000, "primary"), true);
+  // 2. Arm B onset at t=1400ms (> 334ms later, intensity 0.50)
+  assert.equal(r.triggerMeridianPulse(1.3, -0.75, 0.50, "b-2", 1400, "secondary"), true);
+  // 3. Intra-334ms Arm B strike at t=1450ms (intensity 0.95) -> rate-limited, MUST refresh Arm B slot ONLY!
+  assert.equal(r.triggerMeridianPulse(1.4, -0.80, 0.95, "b-3", 1450, "B"), false);
+
+  gl.clearRecordedUniforms();
+  r.render({ snapshot: snap, dtSec: 0.016, elapsedSec: 1.46, nowMs: 1460 });
+  const u1 = gl.getRecordedUniforms();
+  const merKinds1 = u1.find((u) => u.name === "u_pulseIsMeridian").value;
+  const pulseArr1 = u1.find((u) => u.name === "u_pulses").value;
+
+  assert.equal(merKinds1[0], 1.0, "Slot 0 is Arm A (u_pulseIsMeridian = 1.0)");
+  assert.equal(merKinds1[1], 2.0, "Slot 1 is Arm B (u_pulseIsMeridian = 2.0)");
+  assert.ok(Math.abs(pulseArr1[0 * 4 + 3] - 0.55) < 1e-5, "Arm A slot intensity stayed 0.55 (unclobbered by Arm B!)");
+  assert.ok(Math.abs(pulseArr1[1 * 4 + 3] - 0.95) < 1e-5, "Arm B slot intensity refreshed via Math.max to 0.95");
+
+  // 4. Intra-334ms Arm A strike at t=1500ms (intensity 0.90) -> refreshes Arm A slot ONLY!
+  assert.equal(r.triggerMeridianPulse(0, 2.0, 0.90, "b-1", 1500, "A"), false);
+  gl.clearRecordedUniforms();
+  r.render({ snapshot: snap, dtSec: 0.016, elapsedSec: 1.52, nowMs: 1520 });
+  const pulseArr2 = gl.getRecordedUniforms().find((u) => u.name === "u_pulses").value;
+  assert.ok(Math.abs(pulseArr2[0 * 4 + 3] - 0.90) < 1e-5, "Arm A slot refreshed independently to 0.90");
+  assert.ok(Math.abs(pulseArr2[1 * 4 + 3] - 0.95) < 1e-5, "Arm B slot stayed 0.95");
+
+  // 5. Global <= 3/s flash cap holds across alternating Arm A & Arm B storm
+  let accepted = 0;
+  for (let t = 3000; t <= 4000; t += 40) {
+    const arm = (t / 40) % 2 === 0 ? "primary" : "secondary";
+    if (r.triggerMeridianPulse(0, 1.5, 0.8, "b-1", t, arm)) accepted += 1;
+  }
+  assert.ok(accepted <= MAX_SHIMMERS_PER_SEC, `Combined Arm A + Arm B onsets in 1000ms (${accepted}) must be <= 3`);
+
+  r.dispose();
+});
+
+test("v1.1 postcard: Arm B rest print, postcard.arm stacking, dedication replacement, binary-search ellipsis, hostile re-sanitize & TC-11.1.8 parity", () => {
+  const baseSnap = createSampleSnapshot();
+
+  // 1. TC-11.1.8 Zero-regression trace parity (Arm off & empty dedication vs v1.0 omitted fields)
+  for (const theme of ["midnight", "daylight"]) {
+    const cV10 = createMockCanvas2D(10, 10, { charWidthPx: 10 });
+    const cV11Off = createMockCanvas2D(10, 10, { charWidthPx: 10 });
+    const metaBase = {
+      theme,
+      title: "Winter Solstice",
+      epigraph: "A quiet epigraph.",
+      tuningLine: "Tuned in C Lydian",
+      ratiosLine: "Orbits in ratio 1 : 2 : 4",
+      dateLine: "Struck on 24 December 2026",
+      signature: "Composed in CARILLON"
+    };
+    renderPostcardPlate(cV10, baseSnap, metaBase);
+    renderPostcardPlate(
+      cV11Off,
+      createSampleSnapshot({ secondArm: { enabled: false, angleDeg: 180 }, dedication: "" }),
+      { ...metaBase, dedication: "", armLine: "" }
+    );
+    assert.deepEqual(cV11Off.ops, cV10.ops, `TC-11.1.8: ${theme} Postcard trace with Arm off & empty dedication matches v1.0 identically`);
+  }
+
+  // 2. Arm B active + dedication replaces epigraph + armLine stacks 804/832/860 omitting ratios
+  for (const theme of ["midnight", "daylight"]) {
+    const c = createMockCanvas2D(10, 10, { charWidthPx: 10 });
+    const armSnap = createSampleSnapshot({ secondArm: { enabled: true, angleDeg: 120 } });
+    renderPostcardPlate(c, armSnap, {
+      theme,
+      title: "Kepler’s Chord",
+      epigraph: "Preset epigraph that MUST be replaced by dedication.",
+      dedication: "For Marie — Winter Solstice 2026",
+      tuningLine: "Tuned in C Lydian",
+      armLine: "Second line at 120°",
+      ratiosLine: "Orbits in ratio 1 : 2 : 4",
+      dateLine: "Struck on 24 December 2026",
+      signature: "Composed in CARILLON"
+    });
+
+    const texts = c.ops.filter((o) => o.op === "fillText");
+    // Dedication claims (80, 860) replacing epigraph, WITHOUT 4th-arg maxWidth squishing!
+    const dedCall = texts.find((t) => t.x === 80 && t.y === 860);
+    assert.ok(dedCall, `${theme}: dedication rendered at (80, 860)`);
+    assert.equal(dedCall.text, "For Marie — Winter Solstice 2026");
+    assert.equal(dedCall.maxWidth, undefined, "Dedication must use measured ellipsis, NEVER horizontal fillText squishing");
+    assert.equal(dedCall.fillStyle, POSTCARD_PALETTES[theme].dedication);
+    assert.equal(texts.some((t) => t.text.includes("Preset epigraph")), false, "Preset epigraph replaced when dedication set");
+
+    // Right column stacks Tuning (804) / Second line at 120° (832) / Date (860), omitting ratios!
+    assert.equal(texts.find((t) => t.x === 1520 && t.y === 804)?.text, "Tuned in C Lydian");
+    assert.equal(texts.find((t) => t.x === 1520 && t.y === 832)?.text, "Second line at 120°");
+    assert.equal(texts.find((t) => t.x === 1520 && t.y === 860)?.text, "Struck on 24 December 2026");
+    assert.equal(texts.some((t) => t.text.includes("Orbits in ratio")), false, "Ratios omitted when Arm B line active");
+
+    // Zero #8C6422 text in Daylight
+    if (theme === "daylight") {
+      for (const t of texts) {
+        assert.ok(!DAYLIGHT_TEXT_BANNED_HEXES.includes(String(t.fillStyle).toUpperCase()));
+      }
+    }
+
+    // Arm B rendered inside skyRect at 120° in pure engraved rest state (6.5px bezel, zero hover/drag rings)
+    const pcProj = computePostcardProjection(armSnap);
+    const rHandleTrack = computeDefaultHarmonicRings()[7] * pcProj.scale + 12.0;
+    const d120 = getArmDirection(120);
+    const expHx = pcProj.cx + d120.dx * rHandleTrack;
+    const expHy = pcProj.cy - d120.dy * rHandleTrack;
+    const handleRing = c.ops.find(
+      (o) => o.op === "arc" && Math.abs(o.x - expHx) < 0.5 && Math.abs(o.y - expHy) < 0.5 && Math.abs(o.r - 6.5) < 0.1
+    );
+    assert.ok(handleRing, `${theme}: Postcard rendered Arm B 6.5px engraved rest handle at 120°`);
+    const glowRing = c.ops.find(
+      (o) => o.op === "arc" && Math.abs(o.x - expHx) < 0.5 && Math.abs(o.y - expHy) < 0.5 && o.r >= 10.5
+    );
+    assert.equal(glowRing, undefined, `${theme}: Postcard Arm B has zero hover/drag/focus glow chrome`);
+  }
+
+  // 3. Binary-search code-point-safe ellipsis truncation at 760px (72-"W" & 72 astral emoji)
+  const wideCanvas = createMockCanvas2D(10, 10, { charWidthPx: 18 });
+  const seventyTwoW = "W".repeat(72);
+  const truncW = truncateCanvasTextWithEllipsis(wideCanvas.ctx, seventyTwoW, POSTCARD_DEDICATION_MAX_WIDTH);
+  assert.ok(truncW.endsWith("…"), "Wide 72-W string truncates cleanly with U+2026 ellipsis");
+  assert.ok(wideCanvas.ctx.measureText(truncW).width <= POSTCARD_DEDICATION_MAX_WIDTH);
+  assert.equal(truncW.isWellFormed(), true);
+
+  const seventyTwoEmoji = "🎼".repeat(72);
+  const truncEmoji = truncateCanvasTextWithEllipsis(wideCanvas.ctx, seventyTwoEmoji, POSTCARD_DEDICATION_MAX_WIDTH);
+  assert.ok(truncEmoji.endsWith("…"), "72 astral emoji truncates cleanly with ellipsis");
+  assert.equal(truncEmoji.isWellFormed(), true, "Code-point binary search never splits UTF-16 surrogate pairs!");
+
+  // 4. MC-11-12(c): renderPostcardPlate re-sanitizes hostile dedication (BiDi + ZW + controls + lone surrogate)
+  const hostileCanvas = createMockCanvas2D(10, 10, { charWidthPx: 10 });
+  renderPostcardPlate(hostileCanvas, baseSnap, {
+    theme: "daylight",
+    title: "Winter Solstice",
+    dedication: "For\u202E \u200BMarie\uFEFF\n\t\u0000\u00AD\u2066<3\uD800",
+    tuningLine: "Tuned in C Lydian",
+    dateLine: "Struck on 24 December 2026",
+    signature: "Composed in CARILLON"
+  });
+  const hostileDed = hostileCanvas.ops.find((o) => o.op === "fillText" && o.x === 80 && o.y === 860);
+  assert.ok(hostileDed);
+  assert.equal(hostileDed.text, "For Marie <3", "BiDi/ZW/control/lone-surrogate stripped and whitespace collapsed cleanly");
+  assert.equal(hostileDed.text.isWellFormed(), true);
 });

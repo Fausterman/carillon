@@ -23,6 +23,11 @@
 @property --c-divider     { syntax: "<color>"; inherits: true; initial-value: rgba(243, 236, 224, 0.16); }
 @property --c-scrim       { syntax: "<color>"; inherits: true; initial-value: rgba(7, 11, 20, 0.64); }
 @property --c-scrim-sheet { syntax: "<color>"; inherits: true; initial-value: rgba(7, 11, 20, 0.40); }
+@property --c-veil        { syntax: "<color>"; inherits: true; initial-value: rgba(7, 11, 20, 0.48); }
+@property --c-card        { syntax: "<color>"; inherits: true; initial-value: rgba(17, 26, 46, 0.94); }
+@property --c-card-rule   { syntax: "<color>"; inherits: true; initial-value: rgba(212, 175, 106, 0.56); }
+@property --c-input       { syntax: "<color>"; inherits: true; initial-value: rgba(7, 11, 20, 0.48); }
+@property --c-handle      { syntax: "<color>"; inherits: true; initial-value: #E8C987; }
 
 :root,
 :root[data-theme="midnight"] {
@@ -46,6 +51,12 @@
   --c-divider:     rgba(243, 236, 224, 0.16);
   --c-scrim:       rgba(7, 11, 20, 0.64);
   --c-scrim-sheet: rgba(7, 11, 20, 0.40);
+  --c-veil:        rgba(7, 11, 20, 0.48);
+  --c-card:        rgba(17, 26, 46, 0.94);
+  --c-card-rule:   rgba(212, 175, 106, 0.56);
+  --c-input:       rgba(7, 11, 20, 0.48);
+  --c-input-border: var(--c-track);
+  --c-handle:      #E8C987;
   --c-matte:       #070B14;
   --c-thumb-fill:  #F3ECE0;
   --c-thumb-ring:  transparent;
@@ -113,7 +124,12 @@
     --c-hairline var(--t-chrome) var(--ease-out),
     --c-divider var(--t-chrome) var(--ease-out),
     --c-scrim var(--t-chrome) var(--ease-out),
-    --c-scrim-sheet var(--t-chrome) var(--ease-out);
+    --c-scrim-sheet var(--t-chrome) var(--ease-out),
+    --c-veil var(--t-chrome) var(--ease-out),
+    --c-card var(--t-chrome) var(--ease-out),
+    --c-card-rule var(--t-chrome) var(--ease-out),
+    --c-input var(--t-chrome) var(--ease-out),
+    --c-handle var(--t-chrome) var(--ease-out);
 }
 
 :root[data-theme="daylight"] {
@@ -137,6 +153,12 @@
   --c-divider:     rgba(30, 26, 22, 0.16);
   --c-scrim:       rgba(30, 26, 22, 0.32);
   --c-scrim-sheet: rgba(30, 26, 22, 0.16);
+  --c-veil:        rgba(244, 239, 228, 0.56);
+  --c-card:        rgba(244, 239, 228, 0.98);
+  --c-card-rule:   rgba(110, 77, 22, 0.48);
+  --c-input:       rgba(255, 255, 255, 0.56);
+  --c-input-border: var(--c-track);
+  --c-handle:      #6E4D16;
   --c-matte:       #EBE3D2;
   --c-thumb-fill:  #F4EFE4;
   --c-thumb-ring:  #1E1A16;
@@ -309,14 +331,94 @@ input:focus-visible,
   color: var(--c-ink-2);
 }
 
+/* T7 Display — used exclusively for Sky Title on the Greeting Card Veil (G1 <= 5) */
+.t7-display {
+  font-family: var(--font-serif);
+  font-size: 28px;
+  line-height: 36px;
+  font-weight: 400;
+  color: var(--c-ink-1);
+}
+
 /* ============================================================================
- * Layer 0 — Sky Stage & Canvas
+ * Layer 0 — Sky Stage, Canvas & Transparent Arm B DOM Handle (z 5)
  * ============================================================================ */
 
 .sky-stage {
   position: fixed;
   inset: 0;
   z-index: 0;
+  overflow: hidden;
+}
+
+.arm-handle {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 44px;
+  height: 44px;
+  margin: -22px 0 0 -22px;
+  border-radius: 50%;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  z-index: 5;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  opacity: 0;
+  transition: opacity var(--t-standard) var(--ease-out);
+}
+
+.arm-handle.is-visible {
+  opacity: 1;
+}
+
+.arm-handle.is-dragging {
+  cursor: grabbing;
+}
+
+.arm-handle:focus {
+  outline: none;
+}
+
+.arm-handle:focus-visible {
+  outline: 2px solid var(--c-handle);
+  outline-offset: 2px;
+}
+
+@media (max-width: 420px) {
+  .arm-handle:focus-visible {
+    outline-offset: 0px;
+  }
+}
+
+/* Chrome suppressed completely from frame 0 while Greeting Card veil is active */
+body.has-card-veil .landmark-shell {
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+
+body.has-card-veil .plaque-top-left,
+body.has-card-veil .plaque-top-right,
+body.has-card-veil .plaque-compact-preset,
+body.has-card-veil .plaque-compact-hide,
+body.has-card-veil .plaque-dock {
+  animation: none;
+  opacity: 0;
+}
+
+body.card-revealing .plaque-top-left,
+body.card-revealing .plaque-top-right,
+body.card-revealing .plaque-compact-preset,
+body.card-revealing .plaque-compact-hide {
+  animation: plaque-rise-top var(--t-chrome) var(--ease-out) 240ms both;
+}
+
+body.card-revealing .plaque-dock {
+  animation: plaque-rise-dock var(--t-chrome) var(--ease-out) 320ms both;
 }
 
 .sky-canvas {
@@ -1044,11 +1146,16 @@ input:focus-visible,
   max-width: calc(100vw - 32px);
   pointer-events: none;
   opacity: 0;
-  transition: opacity var(--t-standard) var(--ease-in-out);
+  transition: opacity var(--t-standard) var(--ease-in-out), bottom var(--t-fast) var(--ease-out);
 }
 
 .whisper-slot.is-visible {
   opacity: 1;
+}
+
+body.has-dock-tooltip .whisper-slot:not(.is-interactive) {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .whisper-slot.is-interactive {
@@ -1116,6 +1223,10 @@ input:focus-visible,
   .whisper-slot {
     bottom: 104px;
     max-width: 560px;
+  }
+
+  body.has-dock-tooltip .whisper-slot.is-interactive {
+    bottom: 128px;
   }
 }
 
@@ -1443,10 +1554,160 @@ input:focus-visible,
 
 .popover-share {
   width: min(360px, calc(100vw - 48px));
-  padding: 20px;
+  padding: 16px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 16px;
+}
+
+/* Second Line controls inside Scale Popover & More Sheet (UX_SPEC_V1_1 §4.1) */
+.arm-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 4px 4px;
+}
+
+.sheet-section .arm-section {
+  padding: 0;
+}
+
+.arm-angle-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.arm-angle-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  min-height: 16px;
+}
+
+.arm-angle-readout {
+  color: var(--c-accent);
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
+/* Share Panel & Dedication Field (UX_SPEC_V1_1 §5.1–§5.4) */
+.share-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 40px;
+  gap: 8px;
+}
+
+.share-panel-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.dedication-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dedication-label-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  min-height: 16px;
+  gap: 8px;
+}
+
+.dedication-count {
+  font-variant-numeric: tabular-nums lining-nums;
+  color: var(--c-ink-2);
+}
+
+.dedication-input {
+  width: 100%;
+  height: var(--ctl-size);
+  padding: 0 12px;
+  background: var(--c-input);
+  border: 1px solid var(--c-input-border);
+  border-radius: var(--r-control);
+  color: var(--c-ink-1);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 16px;
+  font-weight: 500;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.dedication-input::placeholder {
+  color: var(--c-ink-2);
+  opacity: 1;
+}
+
+.dedication-hint,
+.dedication-cleaned {
+  margin: 0;
+  color: var(--c-ink-2);
+}
+
+.share-copy-btn {
+  width: 100%;
+}
+
+.share-divider {
+  height: 1px;
+  background: var(--c-divider);
+  margin: 0;
+}
+
+/* Save Audio Secondary Button + 2px Accent Progress Edge (NO grey track — WCAG 1.4.11) */
+.wav-export-btn {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  justify-content: flex-start;
+}
+
+.wav-export-btn[aria-busy="true"] {
+  opacity: 1;
+  cursor: progress;
+}
+
+.wav-progress-bar {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2px;
+  width: 0%;
+  background: var(--c-accent);
+  pointer-events: none;
+  transition: width var(--t-tick) var(--ease-out);
+}
+
+/* Compact Share Sheet visualViewport keyboard lift (V11-SB-01 / D-V11-13) */
+.sheet-modal.sheet-share {
+  bottom: var(--vv-kb-offset, 0px);
+  max-height: calc(var(--vv-height, 100dvh) - var(--safe-top) - 16px);
+  overflow-y: auto;
+}
+
+.sheet-share .dialog-title {
+  margin-bottom: 16px;
+}
+
+.sheet-share .dialog-title[tabindex="-1"]:focus {
+  outline: none;
+}
+
+/* Angle Badge reuse of .sling-badge pill (UX_SPEC_V1_1 §4.3) */
+.sling-badge.is-angle-badge {
+  min-width: 56px;
+  justify-content: center;
+}
+
+.sling-badge.is-angle-badge .sling-badge-note {
+  color: var(--c-accent);
 }
 
 .listbox-option {
@@ -1804,6 +2065,130 @@ input:focus-visible,
   transition: opacity var(--t-fast) var(--ease-out);
 }
 
+/* ============================================================================
+ * Layer 45 — Playable Greeting Card Veil (?card=1, UX_SPEC_V1_1 §6)
+ * Flexbox-centered so reduced-motion transform === "none" cleanly (TC-11.3.10)
+ * ============================================================================ */
+
+.card-veil-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--safe-top) 16px var(--safe-bottom);
+  background: var(--c-veil);
+  opacity: 1;
+  transition: opacity var(--t-chrome) var(--ease-in-out);
+}
+
+@media (max-width: 1151.98px), (max-height: 639.98px) {
+  .card-veil-layer {
+    padding-bottom: calc(var(--safe-bottom) + 8vh);
+  }
+}
+
+.card-veil-layer.is-leaving {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.card-panel {
+  position: relative;
+  width: calc(100vw - 32px);
+  max-width: 440px;
+  max-height: calc(100dvh - var(--safe-top) - var(--safe-bottom));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 32px 24px;
+  background: var(--c-card);
+  border: 1px solid var(--c-card-rule);
+  border-radius: var(--r-plaque);
+  box-shadow: var(--shadow-raised);
+  backdrop-filter: blur(16px) saturate(1.1);
+  -webkit-backdrop-filter: blur(16px) saturate(1.1);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  opacity: 0;
+  transform: translateY(8px);
+  transition: opacity var(--t-chrome) var(--ease-out), transform var(--t-chrome) var(--ease-out);
+}
+
+.card-panel::before {
+  content: "";
+  position: absolute;
+  inset: 6px;
+  border: 1px solid var(--c-card-rule);
+  border-radius: 10px;
+  pointer-events: none;
+  opacity: 0.65;
+}
+
+.card-panel.is-open {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.card-panel.is-leaving {
+  opacity: 0;
+  transform: translateY(-8px);
+  transition: opacity var(--t-drawer) var(--ease-in), transform var(--t-drawer) var(--ease-in);
+}
+
+.card-wordmark {
+  margin-bottom: 16px;
+}
+
+.card-eyebrow {
+  margin: 0 0 8px;
+}
+
+.card-title {
+  margin: 0 0 16px;
+  max-width: 100%;
+  word-wrap: break-word;
+}
+
+.card-dedication {
+  margin: 0 0 32px;
+  max-width: 100%;
+  color: var(--c-ink-1);
+  word-wrap: break-word;
+}
+
+.card-listen-btn {
+  height: 48px;
+  min-height: 48px;
+  padding: 0 24px;
+  width: 100%;
+  margin-bottom: 12px;
+}
+
+.card-silent-btn {
+  color: var(--c-ink-1);
+  margin-bottom: 24px;
+}
+
+.card-footer {
+  margin: 0;
+  max-width: 100%;
+}
+
+@media (min-width: 1152px) and (min-height: 640px) {
+  .card-panel {
+    width: min(440px, calc(100vw - 48px));
+    padding: 40px;
+  }
+
+  .card-listen-btn {
+    width: auto;
+    min-width: 240px;
+  }
+}
+
 .drop-overlay.is-visible {
   opacity: 1;
 }
@@ -1845,10 +2230,10 @@ input:focus-visible,
     top: 96px;
     max-width: 480px;
   }
-}
 
-body.has-modal-dialog .toast-region {
-  top: var(--safe-top);
+  body.has-modal-dialog .toast-region {
+    top: var(--safe-top);
+  }
 }
 
 .toast {
@@ -1953,12 +2338,17 @@ body.has-modal-dialog .toast-region {
   .plaque-top-left,
   .plaque-top-right,
   .plaque-compact-preset,
-  .plaque-compact-hide {
+  .plaque-compact-hide,
+  body.card-revealing .plaque-top-left,
+  body.card-revealing .plaque-top-right,
+  body.card-revealing .plaque-compact-preset,
+  body.card-revealing .plaque-compact-hide {
     animation: reduced-fade-in var(--t-fast) var(--ease-in-out) forwards;
     transform: none;
   }
 
-  .plaque-dock {
+  .plaque-dock,
+  body.card-revealing .plaque-dock {
     animation: reduced-fade-in var(--t-fast) var(--ease-in-out) forwards;
     transform: translateX(-50%);
   }
@@ -1978,6 +2368,9 @@ body.has-modal-dialog .toast-region {
   .dialog-panel,
   .postcard-preview-img,
   .drop-overlay,
+  .card-veil-layer,
+  .card-panel,
+  .arm-handle,
   .toast,
   .inspector,
   .sheet-modal {
@@ -1994,10 +2387,19 @@ body.has-modal-dialog .toast-region {
   .tooltip-layer.is-visible,
   .dialog-panel,
   .dialog-panel.is-open,
+  .card-veil-layer,
+  .card-veil-layer.is-leaving,
+  .card-panel,
+  .card-panel.is-open,
+  .card-panel.is-leaving,
   .toast,
   .toast.is-visible,
   .toast.is-leaving {
     transform: none !important;
+  }
+
+  .wav-progress-bar {
+    transition: none !important;
   }
 
   .seg-thumb,

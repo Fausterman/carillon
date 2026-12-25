@@ -5,9 +5,10 @@
  * Zero innerHTML. Named exports only.
  */
 
-import { STRINGS, formatCopy, speedKeyFor } from "./copy.js";
+import { STRINGS, getCopy, formatCopy, speedKeyFor } from "./copy.js";
 import { createIcon } from "./icons.js";
 import { attachFocusTrap } from "./dialogs.js";
+import { getArmDirection, clampArmBAngleDeg } from "../engine/meridian.js";
 
 const PRESET_ORDER = Object.freeze([
   "winter_solstice",
@@ -67,6 +68,9 @@ export function createTooltipManager(tooltipEl) {
     tooltipEl.hidden = true;
     tooltipEl.style.left = "0px";
     tooltipEl.style.top = "0px";
+    if (typeof document !== "undefined" && document.body) {
+      document.body.classList.remove("has-dock-tooltip");
+    }
     return true;
   }
 
@@ -91,6 +95,7 @@ export function createTooltipManager(tooltipEl) {
 
     tooltipEl.style.left = `${Math.round(left)}px`;
     tooltipEl.style.top = `${Math.round(top)}px`;
+    return { preferBelow };
   }
 
   function show(anchor, getText, shortcut) {
@@ -104,7 +109,10 @@ export function createTooltipManager(tooltipEl) {
     currentAnchor = anchor;
     tooltipEl.textContent = fullText;
     tooltipEl.hidden = false;
-    positionFor(anchor);
+    const placed = positionFor(anchor);
+    if (typeof document !== "undefined" && document.body) {
+      document.body.classList.toggle("has-dock-tooltip", !placed.preferBelow);
+    }
     anchor.setAttribute("aria-describedby", tooltipEl.id);
     isVisible = true;
     requestAnimationFrame(() => {
@@ -216,14 +224,20 @@ function buildSegmented({ ariaLabel, options, tooltip, onSelect, fullWidth = fal
   }
 
   function setValue(val, disabledValues = null) {
+    let anySelected = false;
     for (const opt of options) {
       const btn = buttons.get(opt.value);
-      const selected = opt.value === val;
+      const selected = val !== null && val !== undefined && opt.value === val;
+      if (selected) anySelected = true;
       const disabled = disabledValues ? disabledValues.has(opt.value) : false;
       btn.classList.toggle("is-selected", selected);
       btn.setAttribute("aria-checked", selected ? "true" : "false");
       btn.setAttribute("aria-disabled", disabled ? "true" : "false");
       btn.tabIndex = selected ? 0 : -1;
+    }
+    if (!anySelected && options.length > 0) {
+      const firstEnabled = options.find((o) => !disabledValues || !disabledValues.has(o.value)) || options[0];
+      buttons.get(firstEnabled.value).tabIndex = 0;
     }
     syncThumb();
   }
@@ -311,6 +325,7 @@ export function createChromeController({
   restoreWrap,
   whisperSlot,
   edgeChevronsEl,
+  armHandleEl = null,
   popoverLayer,
   sheetScrim,
   sheetLayer,
@@ -339,7 +354,10 @@ export function createChromeController({
     contemplating: false,
     inspectorOpen: false,
     slingActive: false,
-    modalOpen: false
+    modalOpen: false,
+    cardVeilOpen: false,
+    armDragging: false,
+    secondArm: { enabled: false, angleDeg: 180 }
   };
 
   const segmentedInstances = [];
@@ -429,11 +447,13 @@ export function createChromeController({
   shareSkyBtnWide.className = "btn-text";
   shareSkyBtnWide.textContent = STRINGS["ctl.share.label"];
   shareSkyBtnWide.setAttribute("aria-label", STRINGS["ctl.share.label.aria"]);
+  shareSkyBtnWide.setAttribute("aria-haspopup", "dialog");
+  shareSkyBtnWide.setAttribute("aria-expanded", "false");
   shareSkyBtnWide.addEventListener("click", () => {
     actions.onControlActivated();
     actions.onShareSky(shareSkyBtnWide);
   });
-  tooltip.attach(shareSkyBtnWide, () => STRINGS["ctl.share.tip"]);
+  tooltip.attach(shareSkyBtnWide, () => getCopy("ctl.share.tip_v11"));
 
   const trGroup = document.createElement("div");
   trGroup.className = "ctl-group";
@@ -931,9 +951,11 @@ export function createChromeController({
 
   function computeWhisperKind() {
     if (
+      latestState.cardVeilOpen ||
       latestState.contemplating ||
       latestState.inspectorOpen ||
       latestState.slingActive ||
+      latestState.armDragging ||
       latestState.modalOpen ||
       openPopover ||
       openSheet
@@ -1005,8 +1027,9 @@ export function createChromeController({
   // ── POPOVERS (Wide Sky Menu & Scale Menu) ─────────────────────────────────
   function closePopover(returnFocus = true) {
     if (!openPopover) return false;
-    const { el, trigger, outsideHandler } = openPopover;
+    const { el, trigger, outsideHandler, cleanupTrap } = openPopover;
     openPopover = null;
+    if (cleanupTrap) cleanupTrap();
     if (outsideHandler) document.removeEventListener("pointerdown", outsideHandler, true);
     if (trigger) trigger.setAttribute("aria-expanded", "false");
     el.classList.remove("is-open");
@@ -1169,6 +1192,113 @@ export function createChromeController({
     });
   }
 
+  function buildSecondLineControls({ attachTips = true }) {
+    const section = document.createElement("div");
+    section.className = "arm-section";
+
+    const switchRow = document.createElement("button");
+    switchRow.type = "button";
+    switchRow.className = "switch-row";
+    switchRow.setAttribute("role", "switch");
+    switchRow.setAttribute("aria-checked", "false");
+    switchRow.setAttribute("aria-label", getCopy("arm.toggle.label.aria"));
+    switchRow.setAttribute("aria-keyshortcuts", "E");
+
+    const switchLbl = document.createElement("span");
+    switchLbl.className = "t5-control";
+    switchLbl.textContent = getCopy("arm.toggle.label");
+
+    const switchRight = document.createElement("span");
+    switchRight.className = "switch-right";
+    const switchStateText = document.createElement("span");
+    switchStateText.className = "t5-control switch-state-text";
+    switchStateText.textContent = getCopy("arm.toggle.off");
+    const track = document.createElement("span");
+    track.className = "switch-track";
+    track.setAttribute("aria-hidden", "true");
+    const knob = document.createElement("span");
+    knob.className = "switch-knob";
+    track.appendChild(knob);
+    switchRight.appendChild(switchStateText);
+    switchRight.appendChild(track);
+    switchRow.appendChild(switchLbl);
+    switchRow.appendChild(switchRight);
+    switchRow.addEventListener("click", () => {
+      actions.onControlActivated();
+      if (actions.onToggleSecondArm) actions.onToggleSecondArm();
+    });
+    if (attachTips) {
+      tooltip.attach(switchRow, () => getCopy("arm.toggle.tip"), "E");
+    }
+
+    const angleBlock = document.createElement("div");
+    angleBlock.className = "arm-angle-block";
+    angleBlock.hidden = true;
+
+    const angleHeader = document.createElement("div");
+    angleHeader.className = "arm-angle-header";
+    const angleLbl = document.createElement("span");
+    angleLbl.className = "t6-micro";
+    angleLbl.textContent = getCopy("arm.angle.label");
+    const angleReadout = document.createElement("span");
+    angleReadout.className = "t5-control arm-angle-readout";
+    angleReadout.textContent = formatCopy("arm.readout.value", { degrees: 180 });
+    angleHeader.appendChild(angleLbl);
+    angleHeader.appendChild(angleReadout);
+
+    const stopSeg = buildSegmented({
+      ariaLabel: getCopy("arm.angle.label.aria"),
+      tooltip: attachTips ? tooltip : null,
+      fullWidth: true,
+      options: [
+        {
+          value: "180",
+          label: getCopy("arm.angle.180.label"),
+          aria: getCopy("arm.angle.180.label.aria"),
+          getTip: () => getCopy("arm.angle.180.tip")
+        },
+        {
+          value: "120",
+          label: getCopy("arm.angle.120.label"),
+          aria: getCopy("arm.angle.120.label.aria"),
+          getTip: () => getCopy("arm.angle.120.tip")
+        },
+        {
+          value: "90",
+          label: getCopy("arm.angle.90.label"),
+          aria: getCopy("arm.angle.90.label.aria"),
+          getTip: () => getCopy("arm.angle.90.tip")
+        }
+      ],
+      onSelect: (val) => {
+        actions.onControlActivated();
+        if (actions.onSelectArmStop) actions.onSelectArmStop(Number(val));
+      }
+    });
+
+    angleBlock.appendChild(angleHeader);
+    angleBlock.appendChild(stopSeg.group);
+    section.appendChild(switchRow);
+    section.appendChild(angleBlock);
+
+    function sync(arm) {
+      const enabled = Boolean(arm && arm.enabled);
+      const deg = Math.round(clampArmBAngleDeg(arm ? arm.angleDeg : 180));
+      switchRow.setAttribute("aria-checked", enabled ? "true" : "false");
+      switchStateText.textContent = enabled ? getCopy("arm.toggle.on") : getCopy("arm.toggle.off");
+      angleBlock.hidden = !enabled;
+      angleReadout.textContent = formatCopy("arm.readout.value", { degrees: deg });
+      angleReadout.setAttribute("aria-label", formatCopy("arm.readout.value.aria", { degrees: deg }));
+      const stopVal = deg === 180 || deg === 120 || deg === 90 ? String(deg) : null;
+      stopSeg.setValue(stopVal);
+      if (enabled) {
+        requestAnimationFrame(() => stopSeg.syncThumb());
+      }
+    }
+
+    return { section, switchRow, stopSeg, sync };
+  }
+
   function toggleScaleMenu(trigger) {
     if (openPopover && openPopover.kind === "scale") {
       closePopover(true);
@@ -1221,6 +1351,16 @@ export function createChromeController({
     wireListboxNavigation(list, () => closePopover(true));
     pop.appendChild(list);
 
+    // v1.1 Second Line section below scale list (UX_SPEC_V1_1 §4.1 — keeps popover open!)
+    const armDiv = document.createElement("div");
+    armDiv.className = "popover-footer-divider";
+    armDiv.setAttribute("aria-hidden", "true");
+    pop.appendChild(armDiv);
+
+    const armControls = buildSecondLineControls({ attachTips: true });
+    armControls.sync(latestState.secondArm);
+    pop.appendChild(armControls.section);
+
     const rect = trigger.getBoundingClientRect();
     const dockRect = dockWide.getBoundingClientRect();
     const width = 280;
@@ -1231,6 +1371,7 @@ export function createChromeController({
     popoverLayer.appendChild(pop);
     trigger.setAttribute("aria-expanded", "true");
 
+    const cleanupTrap = attachFocusTrap(pop, () => closePopover(true));
     const outsideHandler = (e) => {
       if (!pop.contains(e.target) && !trigger.contains(e.target)) {
         closePopover(false);
@@ -1242,11 +1383,19 @@ export function createChromeController({
       }
     }, 0);
 
-    openPopover = { kind: "scale", el: pop, trigger, outsideHandler };
+    openPopover = {
+      kind: "scale",
+      el: pop,
+      trigger,
+      outsideHandler,
+      cleanupTrap,
+      sync: () => armControls.sync(latestState.secondArm)
+    };
     syncWhisper();
     requestAnimationFrame(() => {
       if (openPopover && openPopover.el === pop) {
         pop.classList.add("is-open");
+        armControls.sync(latestState.secondArm);
         if (selectedBtn) selectedBtn.focus();
       }
     });
@@ -1353,6 +1502,7 @@ export function createChromeController({
 
   function openSkySheet(invoker) {
     if (openSheet) closeSheet(false);
+    if (actions.onModalSheetOpened) actions.onModalSheetOpened();
     const { sheet } = makeSheetShell(STRINGS["ctl.preset.label.aria"], invoker);
     const { wrapper, list, selectedBtn } = buildSkyOptionsList({
       showKeys: false,
@@ -1388,6 +1538,7 @@ export function createChromeController({
 
   function openMoreSheet(invoker) {
     if (openSheet) closeSheet(false);
+    if (actions.onModalSheetOpened) actions.onModalSheetOpened();
     const { sheet } = makeSheetShell(STRINGS["sheet.more.aria"], invoker);
     const sections = document.createElement("div");
     sections.className = "sheet-sections";
@@ -1527,6 +1678,13 @@ export function createChromeController({
     scaleSec.appendChild(scaleHint);
     sections.appendChild(scaleSec);
 
+    // 4b. Second Line (v1.1 — between Scale and Worlds & keeping per UX_SPEC_V1_1 §4.1)
+    const armSec = document.createElement("div");
+    armSec.className = "sheet-section";
+    const armSheetControls = buildSecondLineControls({ attachTips: false });
+    armSec.appendChild(armSheetControls.section);
+    sections.appendChild(armSec);
+
     // 5. Worlds & keeping 2×2 grid
     const actGrid = document.createElement("div");
     actGrid.className = "sheet-actions-grid";
@@ -1598,6 +1756,7 @@ export function createChromeController({
         chip.tabIndex = sel ? 0 : -1;
       }
       scaleHint.textContent = STRINGS[`scale.${latestState.scaleId}.hint`] || "";
+      armSheetControls.sync(latestState.secondArm);
       const full = latestState.bodyCount >= maxBodies;
       addBtnSheet.setAttribute("aria-disabled", full ? "true" : "false");
       addBtnSheet.setAttribute("aria-label", full ? STRINGS["ctl.add.aria_full"] : STRINGS["ctl.add.label.aria"]);
@@ -1637,7 +1796,7 @@ export function createChromeController({
   }
 
   function updateEdgeChevrons(snapshot, renderer) {
-    if (!snapshot || !renderer || latestState.contemplating) {
+    if (!snapshot || !renderer || latestState.contemplating || latestState.cardVeilOpen) {
       for (let i = 0; i < CHEVRON_POOL_SIZE; i += 1) chevronPool[i].hidden = true;
       return;
     }
@@ -1710,6 +1869,113 @@ export function createChromeController({
       } else {
         disc.hidden = true;
       }
+    }
+  }
+
+  // ── Transparent DOM Arm B Handle Positioning (UX_SPEC_V1_1 §4.2, NO data-chrome) ─
+  let lastHandleAriaDeg = null;
+  let handleRevealTimer = null;
+
+  function updateArmHandlePosition(renderer, snapshot) {
+    if (!armHandleEl || !renderer || !snapshot) return;
+    const arm = snapshot.secondArm;
+    const proj = renderer.getProjection();
+    const sheetBlocking = Boolean(openSheet || (!wideMode && latestState.inspectorOpen) || latestState.modalOpen);
+    const visible = Boolean(
+      arm &&
+      arm.enabled &&
+      !latestState.cardVeilOpen &&
+      !sheetBlocking &&
+      proj &&
+      proj.skyRadius >= 110
+    );
+
+    if (!visible) {
+      if (!armHandleEl.hidden) {
+        armHandleEl.classList.remove("is-visible");
+        armHandleEl.hidden = true;
+        armHandleEl.tabIndex = -1;
+      }
+      if (actions.onArmHandleHidden) actions.onArmHandleHidden();
+      if (handleRevealTimer !== null) {
+        clearTimeout(handleRevealTimer);
+        handleRevealTimer = null;
+      }
+      return;
+    }
+
+    const angleDeg = clampArmBAngleDeg(arm.angleDeg);
+    const pos =
+      typeof renderer.getSecondArmHandleScreenPos === "function"
+        ? renderer.getSecondArmHandleScreenPos(angleDeg)
+        : (() => {
+            const dir = getArmDirection(angleDeg);
+            const rOuter = proj.skyRadius * (3.85 / 4.2);
+            const mini = proj.skyRadius < 150 ? Math.max(0.48, Math.min(1, proj.skyRadius / 150)) : 1;
+            const rTrack = rOuter + 12 * mini;
+            return { x: proj.cx + dir.dx * rTrack, y: proj.cy - dir.dy * rTrack };
+          })();
+
+    if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+      armHandleEl.style.transform = `translate3d(${pos.x.toFixed(1)}px, ${pos.y.toFixed(1)}px, 0)`;
+    }
+
+    const rounded = Math.round(angleDeg);
+    if (rounded !== lastHandleAriaDeg) {
+      lastHandleAriaDeg = rounded;
+      armHandleEl.setAttribute("aria-valuenow", String(rounded));
+      armHandleEl.setAttribute("aria-valuetext", formatCopy("arm.handle.valuetext", { degrees: rounded }));
+    }
+
+    if (armHandleEl.hidden) {
+      armHandleEl.hidden = false;
+      armHandleEl.tabIndex = 0;
+      if (isReducedMotion()) {
+        armHandleEl.classList.add("is-visible");
+      } else {
+        if (handleRevealTimer !== null) clearTimeout(handleRevealTimer);
+        handleRevealTimer = setTimeout(() => {
+          handleRevealTimer = null;
+          if (!armHandleEl.hidden) armHandleEl.classList.add("is-visible");
+        }, 240);
+      }
+    }
+  }
+
+  // ── Greeting Card Veil Chrome Suppression (UX_SPEC_V1_1 §6.1 & §3.3) ──────
+  let cardRevealTimer = null;
+  function setCardVeilActive(active) {
+    const next = Boolean(active);
+    latestState.cardVeilOpen = next;
+    if (cardRevealTimer !== null) {
+      clearTimeout(cardRevealTimer);
+      cardRevealTimer = null;
+    }
+    if (next) {
+      document.body.classList.remove("card-revealing");
+      document.body.classList.add("has-card-veil");
+      topBar.setAttribute("aria-hidden", "true");
+      dockBar.setAttribute("aria-hidden", "true");
+      topBar.inert = true;
+      dockBar.inert = true;
+      whisperBootUnlocked = false;
+      syncWhisper(true);
+    } else {
+      topBar.inert = false;
+      dockBar.inert = false;
+      topBar.removeAttribute("aria-hidden");
+      dockBar.removeAttribute("aria-hidden");
+      document.body.classList.remove("has-card-veil");
+      document.body.classList.add("card-revealing");
+      syncViewportMode();
+      const whisperDelay = isReducedMotion() ? 160 : 720;
+      cardRevealTimer = setTimeout(() => {
+        cardRevealTimer = null;
+        document.body.classList.remove("card-revealing");
+        document.body.classList.add("chrome-settled");
+        whisperBootUnlocked = true;
+        syncWhisper(true);
+      }, whisperDelay);
     }
   }
 
@@ -1899,6 +2165,9 @@ export function createChromeController({
       skyFull ? STRINGS["ctl.add.aria_full"] : STRINGS["ctl.add.label.aria"]
     );
 
+    if (openPopover && openPopover.sync) {
+      openPopover.sync();
+    }
     if (openSheet && openSheet.sync) {
       openSheet.sync();
     }
@@ -1912,9 +2181,14 @@ export function createChromeController({
     syncState,
     syncViewportMode,
     setContemplation,
+    setCardVeilActive,
+    setShareExpanded: (expanded) => {
+      shareSkyBtnWide.setAttribute("aria-expanded", expanded ? "true" : "false");
+    },
     announce,
     pulseWhisperSpeaker,
     updateEdgeChevrons,
+    updateArmHandlePosition,
     closePopover,
     closeSheet,
     hasOpenPopoverOrSheet: () => Boolean(openPopover || openSheet),

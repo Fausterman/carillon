@@ -1,6 +1,6 @@
 /**
- * CARILLON v1.0 — Symplectic Velocity-Verlet N-body & analytic Keplerian engine.
- * Closes RT-P1..P14, RT-S3, D-1..D-10b.
+ * CARILLON v1.1 — Symplectic Velocity-Verlet N-body & analytic Keplerian engine.
+ * Closes RT-P1..P14, RT-S3, D-1..D-10b, D-V11-3..D-V11-15, RT11-P1.
  * Pure headless ES module. Float64Array authoritative state. Zero per-substep allocations.
  * Named exports only.
  */
@@ -35,6 +35,18 @@ import {
   RATIO_DRIFT_THRESHOLD,
   PREDICTOR_MAX_DISPLAY_POINTS,
   PREDICTOR_MAX_STEPS,
+  SECOND_ARM_MIN_DEG,
+  SECOND_ARM_MAX_DEG,
+  SECOND_ARM_DEFAULT_DEG,
+  ARM_DETENT_ANGLES_DEG,
+  ARM_SNAP_WINDOW_DEG,
+  ARM_RELEASE_WINDOW_DEG,
+  ARM_B_GAIN,
+  DEDICATION_MAX_CODEPOINTS,
+  WAV_DURATION_SEC,
+  WAV_SAMPLE_RATE,
+  WAV_FADE_IN_SEC,
+  WAV_TAIL_FADE_SEC,
 } from "./constants.js";
 import {
   computeEnergyRaw,
@@ -56,12 +68,23 @@ import {
   computeScaleRingRadii,
 } from "./notes.js";
 import {
+  clampArmBAngleDeg,
+  getArmDirection,
+  snapArmAngle,
+  detectArmCrossingSubstep,
   detectMeridianCrossingSubstep,
   shouldAcceptMeridianCrossing,
   computeMeridianRadiusGate,
+  detectClockworkUnwrappedCrossing,
 } from "./meridian.js";
 import { PRESETS, buildPresetBodies, planetRadiusWorld } from "./presets.js";
-import { encodeBlueprint as encodeBlueprintRaw, decodeBlueprint, sanitizeTitle } from "./blueprint.js";
+import {
+  encodeBlueprint as encodeBlueprintRaw,
+  decodeBlueprint,
+  sanitizeTitle,
+  sanitizeDedication,
+  sanitizeDedicationWithMeta,
+} from "./blueprint.js";
 
 const TWO_PI = Math.PI * 2;
 const CAP = MAX_BODIES;
@@ -135,6 +158,9 @@ function allocateSimState(presetId = "winter_solstice", scaleId = null) {
     nextWorldIndex: 1,
     rngState: 0x51a7c3d1,
     dirty: false,
+    secondArmEnabled: false,
+    secondArmAngleDeg: SECOND_ARM_DEFAULT_DEG,
+    dedication: "",
     energyBaseline: 0,
     energyScale: 1,
     energyDrift: 0,
@@ -165,6 +191,8 @@ function allocateSimState(presetId = "winter_solstice", scaleId = null) {
     lastChimeAge: new Float64Array(CAP),
     cooldownLastMs: new Float64Array(CAP),
     cooldownLastDir: new Int8Array(CAP),
+    cooldownLastMsB: new Float64Array(CAP),
+    cooldownLastDirB: new Int8Array(CAP),
 
     // Per-body metadata objects (reused cleanly; zero allocs during substep)
     ids: new Array(CAP),
@@ -427,6 +455,10 @@ function loadPresetIntoState(state, presetId) {
   state.simTime = 0;
   state.accumulator = 0;
   state.dirty = false;
+  // V5 lifecycle (D-V11-3): Second Line is sky state (resets off on preset/Reset);
+  // Dedication is gift-envelope state (intentionally preserved across presets/Reset!).
+  state.secondArmEnabled = false;
+  state.secondArmAngleDeg = SECOND_ARM_DEFAULT_DEG;
   state.lastMeridianEvents = [];
   state.ephemerisCache = null;
 
@@ -464,6 +496,8 @@ function loadPresetIntoState(state, presetId) {
     state.lastChimeAge[i] = 999;
     state.cooldownLastMs[i] = -1e9;
     state.cooldownLastDir[i] = 0;
+    state.cooldownLastMsB[i] = -1e9;
+    state.cooldownLastDirB[i] = 0;
     state.glide[i] = null;
   }
   state.nextWorldIndex = maxIdx + 1;
@@ -508,6 +542,8 @@ function swapRemoveIndex(state, idx) {
     state.lastChimeAge[idx] = state.lastChimeAge[last];
     state.cooldownLastMs[idx] = state.cooldownLastMs[last];
     state.cooldownLastDir[idx] = state.cooldownLastDir[last];
+    state.cooldownLastMsB[idx] = state.cooldownLastMsB[last];
+    state.cooldownLastDirB[idx] = state.cooldownLastDirB[last];
     state.ids[idx] = state.ids[last];
     state.worldIndex[idx] = state.worldIndex[last];
     state.voices[idx] = state.voices[last];
@@ -692,6 +728,10 @@ function stepStateInternal(state, rawDtSec, wallNowMs) {
 
   const centralBefore = getCentralMassAndPos(state.x, state.y, state.m, state.isStar, state.count);
   const rGate = computeMeridianRadiusGate(state.charL, R_STAR_COLLISION, centralBefore.starCount);
+  // D-V11-5 / RT11-P1: freeze Arm B configuration for the entire substep batch (zero chimes from handle drag).
+  const armBEnabled = Boolean(state.secondArmEnabled);
+  const armBAngleDeg = clampArmBAngleDeg(state.secondArmAngleDeg);
+  const armPassCount = armBEnabled ? 2 : 1;
 
   while (state.accumulator >= state.dt - 1e-12 && substeps < maxSubsteps) {
     // Capture prevPos just before the very last substep for interpolation
@@ -729,60 +769,72 @@ function stepStateInternal(state, rawDtSec, wallNowMs) {
     const refX = cNow.starCount === 1 ? cNow.cx : 0;
     const refY = cNow.starCount === 1 ? cNow.cy : 0;
 
-    // Per-substep meridian crossing check (RT-P6, D-5)
+    // Per-substep meridian crossing check for primary (0°) and optional secondary Arm B (RT-P6, D-5, D-V11-5, D-V11-10)
     for (let i = 0; i < state.count; i += 1) {
       if (state.isStar[i]) continue; // R4 / RT-P5: stars never chime!
-      const crossing = detectMeridianCrossingSubstep(
-        state.subPrevX[i] - refX,
-        state.subPrevY[i] - refY,
-        state.x[i] - refX,
-        state.y[i] - refY,
-        rGate,
-      );
-      if (!crossing) continue;
+      const prevRelX = state.subPrevX[i] - refX;
+      const prevRelY = state.subPrevY[i] - refY;
+      const currRelX = state.x[i] - refX;
+      const currRelY = state.y[i] - refY;
 
-      const cd = { lastWallMs: state.cooldownLastMs[i], lastDirection: state.cooldownLastDir[i] };
-      const subWallMs = nowMs - (maxSubsteps - substeps) * 0.001 + crossing.f * safeRealDt * 1000;
-      if (!shouldAcceptMeridianCrossing(crossing, cd, wallNowMs !== undefined ? nowMs : subWallMs, state.worldExtent)) {
-        continue;
+      for (let armSlot = 0; armSlot < armPassCount; armSlot += 1) {
+        const isSecondary = armSlot === 1;
+        const crossing = detectArmCrossingSubstep(
+          prevRelX,
+          prevRelY,
+          currRelX,
+          currRelY,
+          rGate,
+          isSecondary ? armBAngleDeg : 0,
+        );
+        if (!crossing) continue;
+
+        const cdMsArr = isSecondary ? state.cooldownLastMsB : state.cooldownLastMs;
+        const cdDirArr = isSecondary ? state.cooldownLastDirB : state.cooldownLastDir;
+        const cd = { lastWallMs: cdMsArr[i], lastDirection: cdDirArr[i] };
+        const subWallMs = nowMs - (maxSubsteps - substeps) * 0.001 + crossing.f * safeRealDt * 1000;
+        if (!shouldAcceptMeridianCrossing(crossing, cd, wallNowMs !== undefined ? nowMs : subWallMs, state.worldExtent)) {
+          continue;
+        }
+        cdMsArr[i] = cd.lastWallMs;
+        cdDirArr[i] = cd.lastDirection;
+
+        // D-8 hysteresis check for Gravity drift
+        if (state.physicsMode === "gravity" && state.fixedTriadDegree[i] < 0) {
+          syncBodyNote(state, i, null, true);
+        }
+
+        const noteInfo = getScaleNoteInfo(state.scaleId, state.noteIndex[i]);
+        const mutedOrDimmed = state.muted[i] === 1 || (anySolo && state.solo[i] === 0);
+        if (!mutedOrDimmed) {
+          state.lastChimeAge[i] = 0;
+        }
+        const subFrameOffsetSec = Math.min(
+          safeRealDt,
+          Math.max(0, ((substeps - 1 + crossing.f) * state.dt) / Math.max(0.25, Math.abs(state.speed))),
+        );
+        const speedMag = Math.hypot(state.vx[i], state.vy[i]);
+        const intensity = Math.max(0.45, Math.min(1.0, 0.62 + 0.25 * Math.min(1.5, speedMag)));
+
+        meridianEvents.push({
+          bodyId: state.ids[i],
+          bodyIndex: state.worldIndex[i],
+          worldX: refX + crossing.rx,
+          worldY: refY + crossing.ry,
+          direction: crossing.direction,
+          arm: isSecondary ? "secondary" : "primary",
+          simTime: state.simTime,
+          subFrameOffsetSec,
+          radialNorm: Math.max(0, Math.min(1, crossing.rCross / state.worldExtent)),
+          screenXNorm: Math.max(-1, Math.min(1, (refX + crossing.rx) / state.worldExtent)),
+          note: noteInfo.note,
+          noteSpoken: noteInfo.noteSpoken,
+          freqHz: noteInfo.freqHz,
+          voice: state.voices[i],
+          intensity,
+          mutedOrDimmed,
+        });
       }
-      state.cooldownLastMs[i] = cd.lastWallMs;
-      state.cooldownLastDir[i] = cd.lastDirection;
-
-      // D-8 hysteresis check for Gravity drift
-      if (state.physicsMode === "gravity" && state.fixedTriadDegree[i] < 0) {
-        syncBodyNote(state, i, null, true);
-      }
-
-      const noteInfo = getScaleNoteInfo(state.scaleId, state.noteIndex[i]);
-      const mutedOrDimmed = state.muted[i] === 1 || (anySolo && state.solo[i] === 0);
-      if (!mutedOrDimmed) {
-        state.lastChimeAge[i] = 0;
-      }
-      const subFrameOffsetSec = Math.min(
-        safeRealDt,
-        Math.max(0, ((substeps - 1 + crossing.f) * state.dt) / Math.max(0.25, Math.abs(state.speed))),
-      );
-      const speedMag = Math.hypot(state.vx[i], state.vy[i]);
-      const intensity = Math.max(0.45, Math.min(1.0, 0.62 + 0.25 * Math.min(1.5, speedMag)));
-
-      meridianEvents.push({
-        bodyId: state.ids[i],
-        bodyIndex: state.worldIndex[i],
-        worldX: refX + crossing.rx,
-        worldY: refY + crossing.ry,
-        direction: crossing.direction,
-        simTime: state.simTime,
-        subFrameOffsetSec,
-        radialNorm: Math.max(0, Math.min(1, crossing.rCross / state.worldExtent)),
-        screenXNorm: Math.max(-1, Math.min(1, (refX + crossing.rx) / state.worldExtent)),
-        note: noteInfo.note,
-        noteSpoken: noteInfo.noteSpoken,
-        freqHz: noteInfo.freqHz,
-        voice: state.voices[i],
-        intensity,
-        mutedOrDimmed,
-      });
     }
 
     // Inelastic mergers in Gravity mode (RT-P13, D-6)
@@ -1005,6 +1057,8 @@ function buildSnapshot(state) {
     undoAvailable: false,
     allWorldsTuned: allTuned && worldCount > 1,
     ratiosLabel,
+    secondArm: { enabled: state.secondArmEnabled, angleDeg: state.secondArmAngleDeg },
+    dedication: state.dedication,
   };
 }
 
@@ -1074,6 +1128,8 @@ function addBodyToState(state, spec) {
   state.lastChimeAge[idx] = 999;
   state.cooldownLastMs[idx] = -1e9;
   state.cooldownLastDir[idx] = 0;
+  state.cooldownLastMsB[idx] = -1e9;
+  state.cooldownLastDirB[idx] = 0;
   state.glide[idx] = null;
   state.count = idx + 1;
 
@@ -1531,6 +1587,7 @@ function captureUndoSnapshotFromState(state) {
     nextBodySerial: state.nextBodySerial,
     nextWorldIndex: state.nextWorldIndex,
     dirty: state.dirty,
+    secondArm: { enabled: state.secondArmEnabled, angleDeg: state.secondArmAngleDeg },
     bodies,
   };
 }
@@ -1553,6 +1610,19 @@ function restoreIntoState(state, snap) {
   state.nextBodySerial = snap.nextBodySerial;
   state.nextWorldIndex = snap.nextWorldIndex;
   state.dirty = snap.dirty;
+  if (
+    snap.secondArm &&
+    typeof snap.secondArm === "object" &&
+    typeof snap.secondArm.enabled === "boolean" &&
+    typeof snap.secondArm.angleDeg === "number" &&
+    Number.isFinite(snap.secondArm.angleDeg)
+  ) {
+    state.secondArmEnabled = snap.secondArm.enabled;
+    state.secondArmAngleDeg = clampArmBAngleDeg(snap.secondArm.angleDeg);
+  } else {
+    state.secondArmEnabled = false;
+    state.secondArmAngleDeg = SECOND_ARM_DEFAULT_DEG;
+  }
   state.count = snap.bodies.length;
 
   for (let i = 0; i < snap.bodies.length; i += 1) {
@@ -1580,6 +1650,8 @@ function restoreIntoState(state, snap) {
     state.lastChimeAge[i] = 999;
     state.cooldownLastMs[i] = -1e9;
     state.cooldownLastDir[i] = 0;
+    state.cooldownLastMsB[i] = -1e9;
+    state.cooldownLastDirB[i] = 0;
     state.glide[i] = null;
   }
   syncAccelerationsAndPrev(state);
@@ -1897,6 +1969,51 @@ export function createEngine(initialOptions = {}) {
       }
     },
 
+    getSecondArm() {
+      return { enabled: state.secondArmEnabled, angleDeg: state.secondArmAngleDeg };
+    },
+
+    setSecondArm(spec) {
+      if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+        return { ok: false, reason: "invalid_primitive" };
+      }
+      const hasEnabled = Object.hasOwn(spec, "enabled");
+      const hasAngle = Object.hasOwn(spec, "angleDeg");
+      if (hasEnabled && typeof spec.enabled !== "boolean") {
+        return { ok: false, reason: "invalid_primitive" };
+      }
+      if (hasAngle && (typeof spec.angleDeg !== "number" || !Number.isFinite(spec.angleDeg))) {
+        return { ok: false, reason: "invalid_angle" };
+      }
+      const nextEnabled = hasEnabled ? spec.enabled : state.secondArmEnabled;
+      const nextAngle = hasAngle ? clampArmBAngleDeg(spec.angleDeg) : state.secondArmAngleDeg;
+      if (nextEnabled !== state.secondArmEnabled || nextAngle !== state.secondArmAngleDeg) {
+        state.secondArmEnabled = nextEnabled;
+        state.secondArmAngleDeg = nextAngle;
+        state.dirty = true;
+      }
+      return {
+        ok: true,
+        secondArm: { enabled: state.secondArmEnabled, angleDeg: state.secondArmAngleDeg },
+      };
+    },
+
+    getDedication() {
+      return state.dedication;
+    },
+
+    setDedication(raw) {
+      const cleaned = sanitizeDedicationWithMeta(raw);
+      // V5 lifecycle (D-V11-3): dedication is gift-envelope state, NOT dirty-tracked!
+      state.dedication = cleaned.value;
+      return {
+        ok: true,
+        dedication: cleaned.value,
+        removedChars: cleaned.removedChars,
+        truncated: cleaned.truncated,
+      };
+    },
+
     captureUndoSnapshot() {
       return captureUndoSnapshotFromState(state);
     },
@@ -1956,11 +2073,14 @@ export function createEngine(initialOptions = {}) {
         nextBodySerial: maxIdx + 1,
         nextWorldIndex: maxIdx + 1,
         dirty: false,
+        secondArm: decoded.secondArm || null,
         bodies,
       });
       state.paused = Boolean(decoded.paused);
       state.reversed = Boolean(decoded.reversed);
       state.speed = decoded.speed;
+      // V5 lifecycle (D-V11-3): importing a blueprint replaces the envelope dedication cleanly.
+      state.dedication = typeof decoded.dedication === "string" ? sanitizeDedication(decoded.dedication) : "";
       return { ok: res.ok, snapshot: buildSnapshot(state), reason: res.reason };
     },
   };
@@ -2006,6 +2126,18 @@ export {
   SLING_VELOCITY_GAIN,
   MASS_MIN,
   MASS_MAX,
+  SECOND_ARM_MIN_DEG,
+  SECOND_ARM_MAX_DEG,
+  SECOND_ARM_DEFAULT_DEG,
+  ARM_DETENT_ANGLES_DEG,
+  ARM_SNAP_WINDOW_DEG,
+  ARM_RELEASE_WINDOW_DEG,
+  ARM_B_GAIN,
+  DEDICATION_MAX_CODEPOINTS,
+  WAV_DURATION_SEC,
+  WAV_SAMPLE_RATE,
+  WAV_FADE_IN_SEC,
+  WAV_TAIL_FADE_SEC,
   PRESETS,
   encodeBlueprintRaw as encodeBlueprint,
   decodeBlueprint,
@@ -2013,6 +2145,14 @@ export {
   solveKeplerHyperbolic,
   computeNoteForRadius,
   sanitizeTitle,
+  sanitizeDedication,
+  sanitizeDedicationWithMeta,
+  clampArmBAngleDeg,
+  getArmDirection,
+  snapArmAngle,
+  detectArmCrossingSubstep,
+  detectMeridianCrossingSubstep,
+  detectClockworkUnwrappedCrossing,
   allocateSimState,
   cartesianToElements,
   elementsToCartesian,

@@ -5,6 +5,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 
 import {
   MAX_BODIES,
@@ -13,6 +14,14 @@ import {
   MASS_MIN,
   MASS_MAX,
   MAX_BLUEPRINT_BYTES,
+  SECOND_ARM_MIN_DEG,
+  SECOND_ARM_MAX_DEG,
+  SECOND_ARM_DEFAULT_DEG,
+  ARM_DETENT_ANGLES_DEG,
+  ARM_SNAP_WINDOW_DEG,
+  ARM_RELEASE_WINDOW_DEG,
+  ARM_B_GAIN,
+  DEDICATION_MAX_CODEPOINTS,
   createEngine,
   allocateSimState,
   stepSimulation,
@@ -25,6 +34,12 @@ import {
   solveKeplerHyperbolic,
   computeNoteForRadius,
   sanitizeTitle,
+  sanitizeDedication,
+  sanitizeDedicationWithMeta,
+  clampArmBAngleDeg,
+  getArmDirection,
+  snapArmAngle,
+  detectArmCrossingSubstep,
   computeBarycentre,
   computeAccelerations,
 } from "../src/engine/engine.js";
@@ -1055,4 +1070,454 @@ test("C2-NEW-03: Exclusive single-world Solo clears solo on all other worlds & c
   engine.clearAllSolo();
   s = engine.getSnapshot();
   assert.equal(s.bodies.filter((b) => b.solo).length, 0);
+});
+
+// =========================================================================
+// 7. CARILLON v1.1 — Golden identity, Arm B, Sanitizer, Blueprint v1.1, V5
+// =========================================================================
+
+function sha256Hex16(str) {
+  return createHash("sha256").update(str, "utf8").digest("hex").slice(0, 16);
+}
+
+test("v1.1 TC-11.1.2/3/4: Arm-off golden event & blueprint parity across all 5 presets", () => {
+  const expected = {
+    winter_solstice: { evCount: 9, evSha: "250fed0e58d682b4", encLen: 2474, encSha: "997c73a0488025b2" },
+    keplers_chord: { evCount: 9, evSha: "7b7032d5049c6360", encLen: 2035, encSha: "8f2330f80139ce79" },
+    figure8_waltz: { evCount: 8, evSha: "1f5f450fe8d07303", encLen: 1424, encSha: "f2167b9cd727b300" },
+    binary_hearth: { evCount: 2, evSha: "36a47e24edfa9b21", encLen: 1564, encSha: "05ea03b3a152b7eb" },
+    open_sky: { evCount: 0, evSha: "4f53cda18c2baa0c", encLen: 590, encSha: "f5c1c8583284f956" },
+  };
+
+  for (const [pid, exp] of Object.entries(expected)) {
+    const engine = createEngine({ presetId: pid });
+    const enc = engine.encodeBlueprint({ theme: "midnight" });
+    assert.equal(enc.ok, true);
+    assert.equal(enc.byteLength, exp.encLen, `${pid} encLen mismatch`);
+    assert.equal(sha256Hex16(enc.payload), exp.encSha, `${pid} encSha mismatch`);
+    assert.equal(enc.json.includes('"secondArm"'), false, `${pid} emitted stray secondArm`);
+    assert.equal(enc.json.includes('"dedication"'), false, `${pid} emitted stray dedication`);
+
+    // Decode v1.0 payload yields secondArm: null, dedication: ""
+    const dec = decodeBlueprint(enc.payload);
+    assert.equal(dec.ok, true);
+    assert.equal(dec.value.secondArm, null);
+    assert.equal(dec.value.dedication, "");
+
+    const events = [];
+    for (let k = 0; k < 1800; k += 1) {
+      const res = engine.step(1 / 60, 1000 + k * (1000 / 60));
+      for (const ev of res.meridianEvents) {
+        assert.equal(ev.arm, "primary");
+        const clean = { ...ev };
+        delete clean.arm;
+        events.push(clean);
+      }
+    }
+    assert.equal(events.length, exp.evCount, `${pid} event count mismatch`);
+    const canonical = JSON.stringify(events, (_k, v) =>
+      typeof v === "number" ? Number(v.toFixed(6)) : v,
+    );
+    assert.equal(sha256Hex16(canonical), exp.evSha, `${pid} event SHA mismatch`);
+  }
+});
+
+test("v1.1 A-01..A-12: getArmDirection, snapArmAngle (±4°/±6°), and detectArmCrossingSubstep", () => {
+  assert.equal(SECOND_ARM_MIN_DEG, 15);
+  assert.equal(SECOND_ARM_MAX_DEG, 345);
+  assert.equal(SECOND_ARM_DEFAULT_DEG, 180);
+  assert.deepEqual([...ARM_DETENT_ANGLES_DEG], [90, 120, 180, 240, 270]);
+  assert.equal(ARM_SNAP_WINDOW_DEG, 4);
+  assert.equal(ARM_RELEASE_WINDOW_DEG, 6);
+  assert.equal(ARM_B_GAIN, 0.794);
+  assert.equal(DEDICATION_MAX_CODEPOINTS, 72);
+
+  // Cardinal unit vectors (+y UP, CW from 12 o'clock)
+  const checkDir = (deg, ex, ey) => {
+    const d = getArmDirection(deg);
+    assert.ok(Math.abs(d.dx - ex) < 1e-12);
+    assert.ok(Math.abs(d.dy - ey) < 1e-12);
+    assert.ok(Math.abs(Math.hypot(d.dx, d.dy) - 1) < 1e-12);
+    assert.ok(Math.abs(d.dx * d.px + d.dy * d.py) < 1e-12);
+  };
+  checkDir(0, 0, 1);
+  checkDir(90, 1, 0);
+  checkDir(180, 0, -1);
+  checkDir(270, -1, 0);
+
+  // Clamp & snap hysteresis (±4° enter, ±6° release)
+  assert.equal(clampArmBAngleDeg(0), 15);
+  assert.equal(clampArmBAngleDeg(14.9), 15);
+  assert.equal(clampArmBAngleDeg(345.1), 345);
+  assert.equal(clampArmBAngleDeg(NaN), 180);
+  assert.equal(clampArmBAngleDeg(Infinity), 180);
+
+  assert.deepEqual(snapArmAngle(123.5, null), { deg: 120, snappedDetent: 120 });
+  assert.deepEqual(snapArmAngle(124.5, null), { deg: 124.5, snappedDetent: null });
+  assert.deepEqual(snapArmAngle(125.5, 120), { deg: 120, snappedDetent: 120 });
+  assert.deepEqual(snapArmAngle(126.5, 120), { deg: 126.5, snappedDetent: null });
+  assert.deepEqual(snapArmAngle(90, { activeDetent: 90 }), { deg: 90, snappedDetent: 90 });
+
+  // theta = 0° parity with detectMeridianCrossingSubstep across 1,000 seeded segments
+  let seed = 0x12345678;
+  const rand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return (seed / 4294967296) * 6 - 3;
+  };
+  for (let i = 0; i < 1000; i += 1) {
+    const x0 = rand(); const y0 = rand();
+    const x1 = rand(); const y1 = rand();
+    assert.deepEqual(
+      detectArmCrossingSubstep(x0, y0, x1, y1, 0.3, 0),
+      detectMeridianCrossingSubstep(x0, y0, x1, y1, 0.3),
+    );
+  }
+
+  // Handedness (+1 = CCW, -1 = CW) & opposite half-line rejection at 90°, 120°, 180°, 240°, 270°
+  const ccw90 = detectArmCrossingSubstep(1.5, -0.05, 1.5, 0.05, 0.3, 90);
+  assert.equal(ccw90.direction, 1);
+  assert.ok(Math.abs(ccw90.f - 0.5) < 1e-12);
+  assert.equal(detectArmCrossingSubstep(1.5, 0.05, 1.5, -0.05, 0.3, 90).direction, -1);
+  assert.equal(detectArmCrossingSubstep(-1.5, -0.05, -1.5, 0.05, 0.3, 90), null); // opposite half-line
+
+  assert.equal(detectArmCrossingSubstep(-0.05, -1.5, 0.05, -1.5, 0.3, 180).direction, 1);
+  assert.equal(detectArmCrossingSubstep(0.05, -1.5, -0.05, -1.5, 0.3, 180).direction, -1);
+  assert.equal(detectArmCrossingSubstep(-0.05, 1.5, 0.05, 1.5, 0.3, 180), null);
+
+  assert.equal(detectArmCrossingSubstep(-1.5, 0.05, -1.5, -0.05, 0.3, 270).direction, 1);
+  assert.equal(detectArmCrossingSubstep(-1.5, -0.05, -1.5, 0.05, 0.3, 270).direction, -1);
+  assert.equal(detectArmCrossingSubstep(1.5, 0.05, 1.5, -0.05, 0.3, 270), null);
+
+  // rGate boundary, c0 === 0, prev === curr, non-finite inputs
+  assert.equal(detectArmCrossingSubstep(-0.05, -0.299, 0.05, -0.299, 0.3, 180), null);
+  assert.ok(detectArmCrossingSubstep(-0.05, -0.301, 0.05, -0.301, 0.3, 180));
+  assert.equal(detectArmCrossingSubstep(0, -1.5, 0.1, -1.5, 0.3, 180), null); // starts on ray
+  assert.equal(detectArmCrossingSubstep(1.5, 0, 1.5, 0, 0.3, 90), null);
+  assert.equal(detectArmCrossingSubstep(NaN, -1, 1, -1, 0.3, 180), null);
+  assert.equal(detectArmCrossingSubstep(-1, -1, 1, -1, 0.3, Infinity), null);
+
+  // Clockwork unwrapped crossing generalizes across angles
+  assert.equal(detectClockworkUnwrappedCrossing(-Math.PI * 0.6, -Math.PI * 0.4, 180).direction, 1);
+  assert.equal(detectClockworkUnwrappedCrossing(-Math.PI * 0.4, -Math.PI * 0.6, 180).direction, -1);
+  assert.equal(detectClockworkUnwrappedCrossing(-0.1, 0.1, 90).direction, 1);
+  assert.equal(detectClockworkUnwrappedCrossing(Math.PI - 0.1, Math.PI + 0.1, 270).direction, 1);
+});
+
+test("v1.1 D-V11-5 / RT11-P1: Arm B live crossings, reverse, independent cooldown, swapRemoveIndex sync & 0 drag chimes", () => {
+  // setSecondArm validation & clamping
+  const eng = createEngine({ presetId: "open_sky" });
+  assert.deepEqual(eng.getSecondArm(), { enabled: false, angleDeg: 180 });
+  assert.equal(eng.setSecondArm({ enabled: true, angleDeg: 5 }).secondArm.angleDeg, 15);
+  assert.equal(eng.setSecondArm({ angleDeg: 359 }).secondArm.angleDeg, 345);
+  assert.equal(eng.setSecondArm({ angleDeg: 120 }).ok, true);
+  for (const bad of [NaN, Infinity, -Infinity, "120", null]) {
+    const r = eng.setSecondArm({ angleDeg: bad });
+    assert.equal(r.ok, false);
+    assert.equal(r.reason, "invalid_angle");
+    assert.deepEqual(eng.getSecondArm(), { enabled: true, angleDeg: 120 });
+  }
+  assert.equal(eng.setSecondArm({ enabled: 1 }).reason, "invalid_primitive");
+  assert.equal(eng.setSecondArm(null).reason, "invalid_primitive");
+
+  // Live Clockwork + Gravity Arm B alternating with Arm A (180°) & reverse direction -1
+  for (const mode of ["clockwork", "gravity"]) {
+    const e = createEngine({ presetId: "open_sky" });
+    e.setPhysicsMode(mode);
+    const r = 1.0;
+    const v = Math.sqrt(1.0 / r);
+    e.launchBody({ x: r, y: 0 }, { x: 0, y: v }, { mass: 0.0004 });
+    e.setSecondArm({ enabled: true, angleDeg: 180 });
+
+    const seen = [];
+    let wall = 0;
+    for (let k = 0; k < 200; k += 1) {
+      const res = e.step(0.05, wall);
+      for (const ev of res.meridianEvents) {
+        seen.push(ev);
+        assert.equal(ev.direction, 1);
+        assert.ok(ev.intensity >= 0.45 && ev.intensity <= 1.0);
+      }
+      wall += 50;
+    }
+    assert.ok(seen.some((x) => x.arm === "primary"), `${mode} missing primary`);
+    assert.ok(seen.some((x) => x.arm === "secondary"), `${mode} missing secondary`);
+
+    // Reverse time yields direction -1 on both arms
+    e.setReversed(true);
+    const revSeen = [];
+    for (let k = 0; k < 200; k += 1) {
+      const res = e.step(0.05, wall);
+      for (const ev of res.meridianEvents) {
+        revSeen.push(ev);
+        assert.equal(ev.direction, -1);
+      }
+      wall += 50;
+    }
+    assert.ok(revSeen.some((x) => x.arm === "primary"), `${mode} reverse missing primary`);
+    assert.ok(revSeen.some((x) => x.arm === "secondary"), `${mode} reverse missing secondary`);
+  }
+
+  // Independent per-(body, arm) cooldown: Arm A (0°) -> Arm B (15°) crossed within < 200ms wall time BOTH ring!
+  {
+    const st = allocateSimState("open_sky");
+    st.secondArmEnabled = true;
+    st.secondArmAngleDeg = 15;
+    st.speed = 1;
+    // Start just clockwise of 12 o'clock moving CCW rapidly at r = 1.0
+    addBody(st, { x: 0.08, y: 0.9968, vx: -6.0, vy: 0, mass: 0.0002 });
+    // Actually move CW so body crosses 0° then 15° CW within 1 frame (50ms << 200ms cooldown)!
+    const stCw = allocateSimState("open_sky");
+    stCw.secondArmEnabled = true;
+    stCw.secondArmAngleDeg = 15;
+    stCw.physicsMode = "clockwork";
+    const r = 1.2;
+    stCw.G = 25.0; // fast angular velocity
+    const vCw = Math.sqrt(25.0 / r);
+    const startAng = Math.PI * 0.5 + 0.05; // just CCW of 12 o'clock
+    addBody(stCw, {
+      x: r * Math.cos(startAng),
+      y: r * Math.sin(startAng),
+      vx: vCw * Math.sin(startAng),
+      vy: -vCw * Math.cos(startAng),
+      mass: 0.0002,
+    });
+    const res1 = stepSimulation(stCw, 0.05, 5000);
+    const res1b = stepSimulation(stCw, 0.05, 5050);
+    const evs = [...res1.events.meridianEvents, ...res1b.events.meridianEvents];
+    const arms = evs.map((x) => x.arm);
+    assert.ok(arms.includes("primary") && arms.includes("secondary"), `Expected both arms within 50ms, got ${arms}`);
+    // Same wall time bounce on Arm B must be suppressed by Arm B cooldown!
+    stCw.cooldownLastMsB[1] = 5000;
+    stCw.cooldownLastDirB[1] = -1;
+    const res2 = stepSimulation(stCw, 0.002, 5050);
+    assert.equal(res2.events.meridianEvents.filter((x) => x.arm === "secondary").length, 0);
+  }
+
+  // RT11-P1: swapRemoveIndex copies cooldownLastMsB & cooldownLastDirB
+  {
+    const st = allocateSimState("open_sky");
+    st.secondArmEnabled = true;
+    st.secondArmAngleDeg = 180;
+    addBody(st, { x: 1.0, y: 0, vx: 0, vy: 1.0, mass: 0.0002 }); // idx 1
+    addBody(st, { x: -0.02, y: -1.5, vx: 0.8, vy: 0, mass: 0.0002 }); // idx 2 (last)
+    // First strike on idx 2 at wall=1000ms sets cooldownLastMsB[2] = 1000, cooldownLastDirB[2] = 1
+    const first = stepSimulation(st, 0.05, 1000);
+    const b2Ev = first.events.meridianEvents.filter((x) => x.bodyId === st.ids[2] && x.arm === "secondary");
+    assert.equal(b2Ev.length, 1);
+    assert.equal(st.cooldownLastMsB[2], 1000);
+    assert.equal(st.cooldownLastDirB[2], 1);
+
+    // Move idx 2 back just CCW/CW of 180° to test immediate bounce after removing idx 1
+    st.x[2] = -0.02;
+    st.y[2] = -1.5;
+    st.vx[2] = 0.8;
+    st.vy[2] = 0;
+    const movedId = st.ids[2];
+    const tmp = createEngine({ presetId: "open_sky" });
+    void tmp;
+    // Remove idx 1 via direct removeBody simulation path by swapping manually via engine API
+    const engRm = createEngine({ presetId: "open_sky" });
+    engRm.setSecondArm({ enabled: true, angleDeg: 180 });
+    const a = engRm.launchBody({ x: 1.0, y: 0 }, { x: 0, y: 1.0 }, { mass: 0.0002 });
+    const b = engRm.launchBody({ x: -0.02, y: -1.5 }, { x: 0.8, y: 0 }, { mass: 0.0002 });
+    const r0 = engRm.step(0.05, 1000);
+    assert.equal(r0.meridianEvents.filter((x) => x.bodyId === b.body.id && x.arm === "secondary").length, 1);
+    // Remove world a (earlier slot) so b swaps into a's index; reverse b across 180° within 50ms -> MUST be suppressed!
+    engRm.removeBody(a.body.id);
+    engRm.setReversed(true);
+    const r1 = engRm.step(0.05, 1050);
+    assert.equal(
+      r1.meridianEvents.filter((x) => x.bodyId === b.body.id && x.arm === "secondary").length,
+      0,
+      "RT11-P1: swapRemoveIndex lost Arm B cooldown!",
+    );
+    void movedId;
+  }
+
+  // Drag phantom: sweeping setSecondArm through 36 angles emits 0 chimes
+  {
+    const eDrag = createEngine({ presetId: "winter_solstice" });
+    for (let deg = 15; deg <= 345; deg += 10) {
+      eDrag.setSecondArm({ enabled: true, angleDeg: deg });
+      assert.equal(eDrag.getMeridianEvents().length, 0);
+    }
+    assert.equal(eDrag.step(0, 1000).meridianEvents.length, 0);
+    eDrag.togglePaused();
+    eDrag.setSecondArm({ angleDeg: 90 });
+    assert.equal(eDrag.step(0.05, 1050).meridianEvents.length, 0);
+  }
+
+  // Boundary angles 15° & 345° at 4x + toggle storm stay finite and clean
+  {
+    const eStorm = createEngine({ presetId: "winter_solstice" });
+    eStorm.setSpeed(4);
+    for (let k = 0; k < 20; k += 1) {
+      eStorm.setSecondArm({ enabled: k % 2 === 0, angleDeg: k % 4 < 2 ? 15 : 345 });
+      const res = eStorm.step(0.05, 2000 + k * 50);
+      assert.equal(res.watchdogRolledBack, false);
+    }
+    const snap = eStorm.getSnapshot();
+    assert.ok(snap.bodies.every((b) => Number.isFinite(b.x) && Number.isFinite(b.y)));
+  }
+});
+
+test("v1.1 HD-01..HD-21: Unified dedication sanitizer strips controls/BiDi/ZW/lone surrogates & caps 72 cp", () => {
+  assert.equal(sanitizeDedication("For Mira · 冬 ✦"), "For Mira · 冬 ✦");
+  assert.equal(sanitizeDedication("למירה בשמים"), "למירה בשמים");
+  assert.equal(sanitizeDedication("  hello   world  "), "hello world");
+  assert.equal(sanitizeDedicationWithMeta("  hello  ").removedChars, false);
+  assert.equal(sanitizeDedicationWithMeta(12345).value, "");
+
+  // BiDi controls (isolated)
+  for (const cp of [0x061c, 0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069]) {
+    const res = sanitizeDedicationWithMeta(`a${String.fromCharCode(cp)}b`);
+    assert.equal(res.value, "ab", `BiDi U+${cp.toString(16)} leaked`);
+    assert.equal(res.removedChars, true);
+  }
+  // Zero-width / invisible / soft-hyphen (isolated)
+  for (const cp of [0x200b, 0x200c, 0x200d, 0x2060, 0xfeff, 0x00ad]) {
+    const res = sanitizeDedicationWithMeta(`a${String.fromCharCode(cp)}b`);
+    assert.equal(res.value, "ab", `Invisible U+${cp.toString(16)} leaked`);
+    assert.equal(res.removedChars, true);
+  }
+  // Whitespace controls collapsed to space BEFORE stripping (HD-06a..d)
+  for (const ch of ["\n", "\r", "\t", "\v", "\f", "\u0085", "\u2028", "\u2029"]) {
+    const res = sanitizeDedicationWithMeta(`a${ch}b`);
+    assert.equal(res.value, "a b", `Whitespace control U+${ch.charCodeAt(0).toString(16)} collapsed wrong`);
+    assert.equal(res.removedChars, true);
+  }
+  // ASCII & C1 controls stripped
+  for (const cp of [0x0000, 0x001b, 0x007f, 0x009f]) {
+    const res = sanitizeDedicationWithMeta(`a${String.fromCharCode(cp)}b`);
+    assert.equal(res.value, "ab");
+    assert.equal(res.removedChars, true);
+  }
+  // Code-point cap (72 kept, 73 & 10000 truncated, astral emoji well-formed, post-slice trim)
+  assert.equal(sanitizeDedicationWithMeta("a".repeat(72)).truncated, false);
+  assert.equal(Array.from(sanitizeDedication("a".repeat(73))).length, 72);
+  assert.equal(sanitizeDedicationWithMeta("a".repeat(73)).truncated, true);
+  assert.equal(Array.from(sanitizeDedication("a".repeat(10000))).length, 72);
+  const emojiOut = sanitizeDedication("🌟".repeat(80));
+  assert.equal(Array.from(emojiOut).length, 72);
+  assert.equal(emojiOut.isWellFormed(), true);
+  assert.equal(sanitizeDedication("a".repeat(71) + " b"), "a".repeat(71));
+
+  // Lone UTF-16 surrogates (HD-18)
+  const lone = sanitizeDedicationWithMeta("Hi\uD800There\uDC00!");
+  assert.equal(lone.value, "HiThere!");
+  assert.equal(lone.value.isWellFormed(), true);
+  assert.equal(lone.removedChars, true);
+});
+
+test("v1.1 HB-01..HB-14 & D-V11-3: Blueprint v1.1 round-trip, hostile matrix, V5 lifecycle & headless clone seam", () => {
+  const protoBefore = Object.getOwnPropertyNames(Object.prototype).sort().join(",");
+  const eng = createEngine({ presetId: "winter_solstice" });
+  eng.setSecondArm({ enabled: true, angleDeg: 120 });
+  const dSet = eng.setDedication("Pour Léon · 冬 ✦");
+  assert.equal(dSet.ok, true);
+  assert.equal(dSet.dedication, "Pour Léon · 冬 ✦");
+
+  const enc = eng.encodeBlueprint({ theme: "daylight", title: "Gift" });
+  assert.equal(enc.ok, true);
+  const dec = decodeBlueprint(enc.payload);
+  assert.equal(dec.ok, true);
+  assert.deepEqual(dec.value.secondArm, { enabled: true, angleDeg: 120 });
+  assert.equal(dec.value.dedication, "Pour Léon · 冬 ✦");
+
+  // 24 bodies + Arm B on + 72 astral emoji dedication fits <= 16384 B
+  const full = createEngine({ presetId: "open_sky" });
+  for (let k = 0; k < 23; k += 1) full.quickAddBody();
+  full.setSecondArm({ enabled: true, angleDeg: 240 });
+  full.setDedication("🌟".repeat(72));
+  const encFull = full.encodeBlueprint({ theme: "midnight", title: "Max" });
+  assert.equal(encFull.ok, true);
+  assert.ok(encFull.byteLength <= MAX_BLUEPRINT_BYTES);
+  const decFull = decodeBlueprint(encFull.payload);
+  assert.equal(decFull.ok, true);
+  assert.deepEqual(decFull.value.secondArm, { enabled: true, angleDeg: 240 });
+  assert.equal(Array.from(decFull.value.dedication).length, 72);
+
+  // Isolated hostile v1.1 blueprint matrix
+  const baseObj = JSON.parse(enc.json);
+  const expectFail = (label, raw, reason) => {
+    const r = decodeBlueprint(raw, { format: "json" });
+    assert.equal(r.ok, false, `${label} should fail`);
+    assert.equal(r.reason, reason, `${label} wrong reason ${r.reason}`);
+    assert.equal(({}).polluted, undefined);
+  };
+  expectFail("HB-01 proto", enc.json.replace('"secondArm":{"enabled":true', '"secondArm":{"__proto__":{"polluted":true},"enabled":true'), "forbidden_key");
+  expectFail("HB-02 extra", JSON.stringify({ ...baseObj, secondArm: { enabled: true, angleDeg: 90, x: 1 } }), "unknown_key");
+  expectFail("HB-03 no angle", JSON.stringify({ ...baseObj, secondArm: { enabled: true } }), "invalid_primitive");
+  expectFail("HB-03 no enabled", JSON.stringify({ ...baseObj, secondArm: { angleDeg: 90 } }), "invalid_primitive");
+  expectFail("HB-05 str", JSON.stringify({ ...baseObj, secondArm: "on" }), "invalid_primitive");
+  expectFail("HB-05 arr", JSON.stringify({ ...baseObj, secondArm: [] }), "invalid_primitive");
+  expectFail("HB-06 enabled num", JSON.stringify({ ...baseObj, secondArm: { enabled: 1, angleDeg: 90 } }), "invalid_primitive");
+  expectFail("HB-06 angle str", JSON.stringify({ ...baseObj, secondArm: { enabled: true, angleDeg: "90" } }), "invalid_primitive");
+  expectFail("HB-07 1e999", enc.json.replace('"angleDeg":120', '"angleDeg":1e999'), "non_finite");
+  expectFail("HB-07 -1e999", enc.json.replace('"angleDeg":120', '"angleDeg":-1e999'), "non_finite");
+  expectFail("HB-07 0", JSON.stringify({ ...baseObj, secondArm: { enabled: true, angleDeg: 0 } }), "out_of_range");
+  expectFail("HB-07 14", JSON.stringify({ ...baseObj, secondArm: { enabled: true, angleDeg: 14 } }), "out_of_range");
+  expectFail("HB-07 346", JSON.stringify({ ...baseObj, secondArm: { enabled: true, angleDeg: 346 } }), "out_of_range");
+  expectFail("HB-07 360", JSON.stringify({ ...baseObj, secondArm: { enabled: true, angleDeg: 360 } }), "out_of_range");
+  expectFail("HB-11 ded num", JSON.stringify({ ...baseObj, dedication: 42 }), "invalid_primitive");
+  expectFail("HB-11 ded obj", JSON.stringify({ ...baseObj, dedication: {} }), "invalid_primitive");
+  assert.equal(decodeBlueprint("A".repeat(16385)).reason, "oversized");
+
+  // Null optional keys accepted cleanly as off/empty
+  const nullDec = decodeBlueprint(JSON.stringify({ ...baseObj, secondArm: null, dedication: null }), { format: "json" });
+  assert.equal(nullDec.ok, true);
+  assert.equal(nullDec.value.secondArm, null);
+  assert.equal(nullDec.value.dedication, "");
+
+  // V5 lifecycle (D-V11-3): Second Line dirty/preset-off/Undo-restored; Dedication NOT dirty & survives preset/Reset
+  const life = createEngine({ presetId: "winter_solstice" });
+  assert.equal(life.getSnapshot().dirty, false);
+  life.setDedication("For Leo");
+  assert.equal(life.getSnapshot().dirty, false, "Dedication must NOT mark sky dirty");
+  life.setSecondArm({ enabled: true, angleDeg: 270 });
+  assert.equal(life.getSnapshot().dirty, true, "Second Line must mark sky dirty");
+  const undoSnap = life.captureUndoSnapshot();
+
+  // Preset switch / Reset clears Second Line off, keeps Dedication intact!
+  life.loadPreset("keplers_chord");
+  assert.deepEqual(life.getSecondArm(), { enabled: false, angleDeg: 180 });
+  assert.equal(life.getDedication(), "For Leo");
+
+  // Undo restores Second Line while preserving Dedication
+  assert.equal(life.restoreUndoSnapshot(undoSnap).ok, true);
+  assert.deepEqual(life.getSecondArm(), { enabled: true, angleDeg: 270 });
+  assert.equal(life.getDedication(), "For Leo");
+
+  // Importing a v1.0 blueprint (no dedication key) replaces envelope dedication with ""
+  const v10Payload = createEngine({ presetId: "open_sky" }).encodeBlueprint().payload;
+  const v10Dec = decodeBlueprint(v10Payload);
+  life.applyBlueprint(v10Dec.value);
+  assert.equal(life.getDedication(), "");
+  assert.deepEqual(life.getSecondArm(), { enabled: false, angleDeg: 180 });
+
+  // Headless clone seam for sky_export.js (live paused/dirty state untouched!)
+  const live = createEngine({ presetId: "winter_solstice" });
+  live.setSecondArm({ enabled: true, angleDeg: 180 });
+  live.updateBody("b-2", { solo: true });
+  live.updateBody("b-3", { muted: true });
+  live.setSpeed(2);
+  live.setReversed(true);
+  live.togglePaused();
+  const liveBefore = live.getSnapshot();
+  const cloneEnc = encodeBlueprint(liveBefore);
+  const cloneDec = decodeBlueprint(cloneEnc.payload);
+  const clone = createEngine();
+  assert.equal(clone.applyBlueprint(cloneDec.value).ok, true);
+  if (clone.getSnapshot().paused) clone.togglePaused();
+  let cloneEvents = 0;
+  for (let k = 0; k < 320; k += 1) {
+    cloneEvents += clone.step(0.05, 1000 + k * 50).meridianEvents.length;
+  }
+  assert.ok(cloneEvents > 0);
+  const liveAfter = live.getSnapshot();
+  assert.equal(liveAfter.simTime, liveBefore.simTime);
+  assert.equal(liveAfter.paused, true);
+  assert.equal(liveAfter.bodies[1].x, liveBefore.bodies[1].x);
+  assert.deepEqual(liveAfter.secondArm, liveBefore.secondArm);
+  assert.equal(Object.getOwnPropertyNames(Object.prototype).sort().join(","), protoBefore);
 });

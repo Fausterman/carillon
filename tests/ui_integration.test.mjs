@@ -484,7 +484,7 @@ test("scripts/bundle.mjs builds standalone dist/carillon.html when full module g
   const outPath = path.join(ROOT_DIR, "dist", "carillon.html");
   const res = bundleCarillon({ rootDir: ROOT_DIR, outPath });
   assert.ok(res.moduleCount >= 15, `Expected >= 15 bundled modules, got ${res.moduleCount}`);
-  assert.ok(res.byteLength > 10_000 && res.byteLength < 500 * 1024);
+  assert.ok(res.byteLength > 10_000 && res.byteLength < 750 * 1024);
 
   const html = fs.readFileSync(outPath, "utf8");
   assert.match(html, /<style>[\s\S]*<\/style>/);
