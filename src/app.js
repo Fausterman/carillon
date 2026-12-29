@@ -734,7 +734,7 @@ export function bootCarillon() {
 
   // ── Share Panel & Copy Link (UX_SPEC_V1_1 §5, D-V11-1, D-V11-6) ───────────
   function buildShareUrlForCurrentSky(cardMode) {
-    const encoded = engine.encodeBlueprint({ theme });
+    const encoded = engine.encodeBlueprint({ theme, compact: true });
     if (!encoded.ok) {
       return { ok: false, reason: encoded.reason || "invalid_blueprint" };
     }
