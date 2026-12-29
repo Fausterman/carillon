@@ -1,5 +1,6 @@
 /**
- * CARILLON v1.0 — Strict v=1 blueprint encoder/decoder (RT-S1, RT-S2, RT-S3, RT-S4, D-9).
+ * CARILLON v1.1.2 — Strict v=1 (canonical) & v=2 (compact tuple) blueprint encoder/decoder
+ * (RT-S1, RT-S2, RT-S3, RT-S4, D-9, v1.1.2 compact share links).
  *
  * Security invariants:
  * - Pre-decode byte length cap: MAX_BLUEPRINT_BYTES = 16,384 B (D-9).
@@ -17,16 +18,23 @@ import {
   MAX_BLUEPRINT_BYTES,
   MAX_TITLE_CODEPOINTS,
   FORBIDDEN_KEYS,
+  PRESET_IDS,
   PRESET_ID_SET,
+  PHYSICS_MODES,
   PHYSICS_MODE_SET,
+  SCALE_IDS,
   SCALE_ID_SET,
+  THEME_IDS,
   THEME_ID_SET,
+  VOICE_IDS,
   VOICE_ID_SET,
   ARCHETYPE_ID_SET,
   SPEED_DETENT_SET,
   WORLD_EXTENT,
   Q_MIN_DEFAULT,
   DEFAULT_EPS,
+  R_STAR_COLLISION,
+  MASS_MIN,
   MASS_MAX,
   SECOND_ARM_MIN_DEG,
   SECOND_ARM_MAX_DEG,
@@ -78,6 +86,28 @@ const BODY_ALLOWED_KEYS = new Set([
 ]);
 
 const RATIO_ALLOWED_KEYS = new Set(["p", "q"]);
+
+// v1.1.2 compact v=2 allowlist & index maps (keeps share URLs < 2,000 base64url chars)
+const V2_ROOT_ALLOWED_KEYS = new Set([
+  "v",
+  "p",
+  "m",
+  "s",
+  "th",
+  "sp",
+  "fl",
+  "a",
+  "ti",
+  "d",
+  "e",
+  "b",
+]);
+const PRESET_TO_INDEX = new Map(PRESET_IDS.map((id, idx) => [id, idx]));
+const PHYSICS_TO_INDEX = new Map(PHYSICS_MODES.map((id, idx) => [id, idx]));
+const SCALE_TO_INDEX = new Map(SCALE_IDS.map((id, idx) => [id, idx]));
+const THEME_TO_INDEX = new Map(THEME_IDS.map((id, idx) => [id, idx]));
+const VOICE_TO_INDEX = new Map(VOICE_IDS.map((id, idx) => [id, idx]));
+const V2_MAX_BODY_FLAGS = 4095; // bits 0..11 packed integer
 
 const BASE64URL_RE = /^[A-Za-z0-9\-_]+$/;
 const SAFE_ID_RE = /^[A-Za-z0-9_\-]{1,32}$/;
@@ -206,8 +236,167 @@ function normalizeZero(n) {
   return n === 0 ? 0 : n;
 }
 
+function roundNum(n, decimals) {
+  if (typeof n !== "number" || !Number.isFinite(n)) return 0;
+  const r = Number(n.toFixed(decimals));
+  return r === 0 ? 0 : r;
+}
+
+function defaultPlanetRadiusWorld(mass) {
+  // Mirrors presets.js planetRadiusWorld(mass) without introducing a module edge.
+  return Math.max(0.025, Math.min(0.11, 0.045 * Math.cbrt(mass / 0.0004)));
+}
+
+function validateBodyCollisionsAndMode(cleanBodies, presetId, physicsMode, G) {
+  // RT-S3: reject physically hostile coincident bodies or bodies inside star collision floor
+  const stars = cleanBodies.filter((b) => b.isStar);
+  for (let i = 0; i < cleanBodies.length; i += 1) {
+    const a = cleanBodies[i];
+    for (let j = i + 1; j < cleanBodies.length; j += 1) {
+      const b = cleanBodies[j];
+      const dist = Math.hypot(a.x - b.x, a.y - b.y);
+      const minSep = Math.max(1e-4, (a.radiusWorld + b.radiusWorld) * 0.5);
+      if (dist < minSep) {
+        return { ok: false, reason: "collision_invalid" };
+      }
+    }
+    if (!a.isStar && stars.length >= 1) {
+      for (let sIdx = 0; sIdx < stars.length; sIdx += 1) {
+        const ds = Math.hypot(a.x - stars[sIdx].x, a.y - stars[sIdx].y);
+        if (ds < Q_MIN_DEFAULT * 0.9) {
+          return { ok: false, reason: "collision_invalid" };
+        }
+      }
+      if (stars.length === 1 && physicsMode === "clockwork") {
+        const mu = G * (stars[0].mass + a.mass);
+        const el = cartesianToElements(a.x - stars[0].x, a.y - stars[0].y, a.vx - stars[0].vx, a.vy - stars[0].vy, mu);
+        if (!el.valid) {
+          return { ok: false, reason: "collision_invalid" };
+        }
+      }
+    }
+  }
+  // Figure-8 OR 0-star custom blueprint cannot load in clockwork mode (D-3, RT-P8)
+  const resolvedMode = presetId === "figure8_waltz" || stars.length === 0 ? "gravity" : physicsMode;
+  return { ok: true, resolvedMode };
+}
+
+function encodeBlueprintCompact(stateSnapshot, safeTitle, safeTheme, cleanDedication) {
+  const presetId = stateSnapshot.presetId && PRESET_ID_SET.has(stateSnapshot.presetId)
+    ? stateSnapshot.presetId
+    : null;
+  const physicsMode = PHYSICS_MODE_SET.has(stateSnapshot.physicsMode)
+    ? stateSnapshot.physicsMode
+    : "gravity";
+  const scaleId = SCALE_ID_SET.has(stateSnapshot.scaleId) ? stateSnapshot.scaleId : "lydian";
+  const speed = SPEED_DETENT_SET.has(stateSnapshot.speed) ? stateSnapshot.speed : 1;
+  const worldExtent = Number.isFinite(stateSnapshot.worldExtent) ? stateSnapshot.worldExtent : WORLD_EXTENT;
+  const eps = Number.isFinite(stateSnapshot.eps) ? stateSnapshot.eps : DEFAULT_EPS;
+  const G = Number.isFinite(stateSnapshot.G) ? stateSnapshot.G : 1.0;
+  const simTime = normalizeZero(Number.isFinite(stateSnapshot.simTime) ? stateSnapshot.simTime : 0);
+
+  const root = {
+    v: 2,
+  };
+  if (presetId !== null) {
+    root.p = PRESET_TO_INDEX.get(presetId);
+  }
+  root.m = PHYSICS_TO_INDEX.get(physicsMode);
+  root.s = SCALE_TO_INDEX.get(scaleId);
+  root.th = THEME_TO_INDEX.get(safeTheme);
+  root.sp = speed;
+
+  const rootFlags = (stateSnapshot.paused ? 1 : 0) | (stateSnapshot.reversed ? 2 : 0);
+  if (rootFlags !== 0) {
+    root.fl = rootFlags;
+  }
+
+  const arm = stateSnapshot.secondArm;
+  if (
+    arm &&
+    arm.enabled === true &&
+    typeof arm.angleDeg === "number" &&
+    Number.isFinite(arm.angleDeg)
+  ) {
+    const clampedDeg = Math.max(SECOND_ARM_MIN_DEG, Math.min(SECOND_ARM_MAX_DEG, arm.angleDeg));
+    root.a = roundNum(clampedDeg, 3);
+  }
+  if (safeTitle !== null && safeTitle.length > 0) {
+    root.ti = safeTitle;
+  }
+  if (cleanDedication.length > 0) {
+    root.d = cleanDedication;
+  }
+  if (worldExtent !== WORLD_EXTENT || eps !== DEFAULT_EPS || G !== 1.0 || simTime !== 0) {
+    root.e = [roundNum(worldExtent, 4), roundNum(eps, 6), roundNum(G, 6), roundNum(simTime, 4)];
+  }
+
+  const srcBodies = Array.isArray(stateSnapshot.bodies) ? stateSnapshot.bodies : [];
+  const tuples = [];
+  for (let i = 0; i < srcBodies.length; i += 1) {
+    const b = srcBodies[i];
+    const isStar = Boolean(b.isStar);
+    const starVariant = b.starVariant === 1 ? 1 : 0;
+    const hasRings = Boolean(b.hasRings);
+    const muted = Boolean(b.muted);
+    const solo = Boolean(b.solo);
+    const voiceIdx = VOICE_TO_INDEX.has(b.voice) ? VOICE_TO_INDEX.get(b.voice) : 0;
+    const archIdx = ARCHETYPE_ID_SET.has(b.archetype) ? b.archetype : 0;
+    const triadCode = b.triadIndex === 0 || b.triadIndex === 1 || b.triadIndex === 2 ? b.triadIndex + 1 : 0;
+    const flags =
+      (isStar ? 1 : 0) |
+      (starVariant << 1) |
+      (hasRings ? 4 : 0) |
+      (muted ? 8 : 0) |
+      (solo ? 16 : 0) |
+      (voiceIdx << 5) |
+      (archIdx << 7) |
+      (triadCode << 10);
+
+    const roundedMass = roundNum(b.mass, 6);
+    const noteIndex = b.noteIndex | 0;
+    const seed = roundNum(b.seed, 1);
+    const tuple = [
+      roundNum(b.x, 5),
+      roundNum(b.y, 5),
+      roundNum(b.vx, 5),
+      roundNum(b.vy, 5),
+      roundedMass,
+      flags,
+      noteIndex,
+      seed,
+    ];
+
+    const hasRatio = Boolean(b.ratio && Number.isInteger(b.ratio.p) && Number.isInteger(b.ratio.q));
+    const expectedR = isStar ? R_STAR_COLLISION : defaultPlanetRadiusWorld(roundedMass);
+    const hasCustomR = Number.isFinite(b.radiusWorld) && Math.abs(b.radiusWorld - expectedR) > 1e-4;
+    if (hasRatio || hasCustomR) {
+      tuple.push(hasRatio ? [b.ratio.p, b.ratio.q] : null);
+    }
+    if (hasCustomR) {
+      tuple.push(roundNum(b.radiusWorld, 5));
+    }
+    tuples.push(tuple);
+  }
+  root.b = tuples;
+
+  const json = JSON.stringify(root);
+  const bytes = utf8Encoder.encode(json);
+  const payload = bytesToBase64Url(bytes);
+  const ok = payload.length <= MAX_BLUEPRINT_BYTES;
+  return {
+    ok,
+    payload,
+    json,
+    byteLength: payload.length,
+    reason: ok ? undefined : "oversized",
+  };
+}
+
 /**
- * Encode an engine snapshot (full float64 precision, uncompressed UTF-8 base64url, D-9).
+ * Encode an engine snapshot.
+ * Default emits canonical v=1 (byte-identical to v1.0/v1.1).
+ * Pass `{ compact: true }` to emit v=2 compact tuple JSON for share URLs (< 2,000 chars @ 24 bodies).
  */
 export function encodeBlueprint(stateSnapshot, meta = {}) {
   const safeTitle =
@@ -218,6 +407,17 @@ export function encodeBlueprint(stateSnapshot, meta = {}) {
     meta && typeof meta.theme === "string" && THEME_ID_SET.has(meta.theme)
       ? meta.theme
       : "midnight";
+  const rawDedication =
+    meta && typeof meta.dedication === "string"
+      ? meta.dedication
+      : typeof stateSnapshot.dedication === "string"
+        ? stateSnapshot.dedication
+        : "";
+  const cleanDedication = sanitizeDedication(rawDedication);
+
+  if (meta && meta.compact === true) {
+    return encodeBlueprintCompact(stateSnapshot, safeTitle, safeTheme, cleanDedication);
+  }
 
   const bodiesPayload = [];
   const srcBodies = Array.isArray(stateSnapshot.bodies) ? stateSnapshot.bodies : [];
@@ -284,13 +484,6 @@ export function encodeBlueprint(stateSnapshot, meta = {}) {
       angleDeg: Math.max(SECOND_ARM_MIN_DEG, Math.min(SECOND_ARM_MAX_DEG, arm.angleDeg)),
     };
   }
-  const rawDedication =
-    meta && typeof meta.dedication === "string"
-      ? meta.dedication
-      : typeof stateSnapshot.dedication === "string"
-        ? stateSnapshot.dedication
-        : "";
-  const cleanDedication = sanitizeDedication(rawDedication);
   if (cleanDedication.length > 0) {
     root.dedication = cleanDedication;
   }
@@ -305,6 +498,276 @@ export function encodeBlueprint(stateSnapshot, meta = {}) {
     json,
     byteLength: payload.length,
     reason: ok ? undefined : "oversized",
+  };
+}
+
+function decodeBlueprintV2(parsed) {
+  const rootKeyCheck = checkForbiddenAndUnknownKeys(parsed, V2_ROOT_ALLOWED_KEYS);
+  if (!rootKeyCheck.ok) return rootKeyCheck;
+
+  let presetId = null;
+  if (Object.hasOwn(parsed, "p") && parsed.p !== null) {
+    if (typeof parsed.p !== "number" || !Number.isInteger(parsed.p)) {
+      return { ok: false, reason: "invalid_primitive" };
+    }
+    if (parsed.p < 0 || parsed.p >= PRESET_IDS.length) {
+      return { ok: false, reason: "invalid_enum" };
+    }
+    presetId = PRESET_IDS[parsed.p];
+  }
+
+  if (!Object.hasOwn(parsed, "m") || typeof parsed.m !== "number" || !Number.isInteger(parsed.m)) {
+    return { ok: false, reason: "invalid_primitive" };
+  }
+  if (parsed.m < 0 || parsed.m >= PHYSICS_MODES.length) {
+    return { ok: false, reason: "invalid_enum" };
+  }
+  const physicsMode = PHYSICS_MODES[parsed.m];
+
+  if (!Object.hasOwn(parsed, "s") || typeof parsed.s !== "number" || !Number.isInteger(parsed.s)) {
+    return { ok: false, reason: "invalid_primitive" };
+  }
+  if (parsed.s < 0 || parsed.s >= SCALE_IDS.length) {
+    return { ok: false, reason: "invalid_enum" };
+  }
+  const scaleId = SCALE_IDS[parsed.s];
+
+  let theme = "midnight";
+  if (Object.hasOwn(parsed, "th")) {
+    if (typeof parsed.th !== "number" || !Number.isInteger(parsed.th)) {
+      return { ok: false, reason: "invalid_primitive" };
+    }
+    if (parsed.th < 0 || parsed.th >= THEME_IDS.length) {
+      return { ok: false, reason: "invalid_enum" };
+    }
+    theme = THEME_IDS[parsed.th];
+  }
+
+  if (!Object.hasOwn(parsed, "sp") || typeof parsed.sp !== "number" || !Number.isFinite(parsed.sp) || !SPEED_DETENT_SET.has(parsed.sp)) {
+    return { ok: false, reason: "out_of_range" };
+  }
+  const speed = parsed.sp;
+
+  let rootFlags = 0;
+  if (Object.hasOwn(parsed, "fl")) {
+    if (typeof parsed.fl !== "number" || !Number.isInteger(parsed.fl)) {
+      return { ok: false, reason: "invalid_primitive" };
+    }
+    if (parsed.fl < 0 || parsed.fl > 3) {
+      return { ok: false, reason: "out_of_range" };
+    }
+    rootFlags = parsed.fl;
+  }
+  const paused = (rootFlags & 1) !== 0;
+  const reversed = (rootFlags & 2) !== 0;
+
+  let secondArm = null;
+  if (Object.hasOwn(parsed, "a") && parsed.a !== null) {
+    if (typeof parsed.a !== "number") {
+      return { ok: false, reason: "invalid_primitive" };
+    }
+    if (!Number.isFinite(parsed.a)) {
+      return { ok: false, reason: "non_finite" };
+    }
+    if (parsed.a < SECOND_ARM_MIN_DEG || parsed.a > SECOND_ARM_MAX_DEG) {
+      return { ok: false, reason: "out_of_range" };
+    }
+    secondArm = { enabled: true, angleDeg: parsed.a };
+  }
+
+  const titleCheck = Object.hasOwn(parsed, "ti")
+    ? validateStrictTitle(parsed.ti)
+    : { ok: true, value: null };
+  if (!titleCheck.ok) return titleCheck;
+
+  let dedication = "";
+  if (Object.hasOwn(parsed, "d") && parsed.d !== null) {
+    if (typeof parsed.d !== "string") {
+      return { ok: false, reason: "invalid_primitive" };
+    }
+    dedication = sanitizeDedication(parsed.d);
+  }
+
+  let worldExtent = WORLD_EXTENT;
+  let eps = DEFAULT_EPS;
+  let G = 1.0;
+  let simTime = 0;
+  if (Object.hasOwn(parsed, "e")) {
+    if (!Array.isArray(parsed.e) || parsed.e.length !== 4) {
+      return { ok: false, reason: "invalid_primitive" };
+    }
+    for (let k = 0; k < 4; k += 1) {
+      if (typeof parsed.e[k] !== "number" || !Number.isFinite(parsed.e[k])) {
+        return { ok: false, reason: "non_finite" };
+      }
+    }
+    worldExtent = parsed.e[0];
+    eps = parsed.e[1];
+    G = parsed.e[2];
+    simTime = parsed.e[3];
+    if (!isFiniteInRange(worldExtent, 1.0, 20.0)) return { ok: false, reason: "out_of_range" };
+    if (!isFiniteInRange(eps, 0.0, 0.5)) return { ok: false, reason: "out_of_range" };
+    if (!isFiniteInRange(G, 0.01, 100.0)) return { ok: false, reason: "out_of_range" };
+    if (Math.abs(simTime) > 1e9) return { ok: false, reason: "out_of_range" };
+  }
+
+  if (!Object.hasOwn(parsed, "b") || !Array.isArray(parsed.b)) {
+    return { ok: false, reason: "invalid_bodies" };
+  }
+  if (parsed.b.length > MAX_BODIES) {
+    return { ok: false, reason: "too_many_bodies" };
+  }
+
+  let starsInRoot = 0;
+  for (let i = 0; i < parsed.b.length; i += 1) {
+    const tup = parsed.b[i];
+    if (!Array.isArray(tup) || tup.length < 8 || tup.length > 10) {
+      return { ok: false, reason: "invalid_bodies" };
+    }
+    const f = tup[5];
+    if (typeof f === "number" && Number.isInteger(f) && f >= 0 && f <= V2_MAX_BODY_FLAGS && (f & 1) === 1) {
+      starsInRoot += 1;
+    }
+  }
+  const isExactFigure8 =
+    presetId === "figure8_waltz" && starsInRoot === 0 && parsed.b.length === 3;
+
+  const cleanBodies = [];
+  let starSerial = 0;
+  let worldSerial = 1;
+  for (let i = 0; i < parsed.b.length; i += 1) {
+    const tup = parsed.b[i];
+    const x = tup[0];
+    const y = tup[1];
+    const vx = tup[2];
+    const vy = tup[3];
+    const mass = tup[4];
+    const flags = tup[5];
+    const noteIndex = tup[6];
+    const seed = tup[7];
+
+    for (let k = 0; k < 5; k += 1) {
+      if (typeof tup[k] !== "number" || !Number.isFinite(tup[k])) {
+        return { ok: false, reason: "non_finite" };
+      }
+    }
+    if (typeof flags !== "number" || !Number.isInteger(flags) || flags < 0 || flags > V2_MAX_BODY_FLAGS) {
+      return { ok: false, reason: "invalid_enum" };
+    }
+    if (typeof noteIndex !== "number" || !Number.isInteger(noteIndex) || noteIndex < 0 || noteIndex > 64) {
+      return { ok: false, reason: "out_of_range" };
+    }
+    if (typeof seed !== "number" || !Number.isFinite(seed)) {
+      return { ok: false, reason: "non_finite" };
+    }
+    if (!isFiniteInRange(seed, 0, 1000)) {
+      return { ok: false, reason: "out_of_range" };
+    }
+    if (!isFiniteInRange(x, -50, 50) || !isFiniteInRange(y, -50, 50)) {
+      return { ok: false, reason: "out_of_range" };
+    }
+    if (!isFiniteInRange(vx, -50, 50) || !isFiniteInRange(vy, -50, 50)) {
+      return { ok: false, reason: "out_of_range" };
+    }
+
+    const isStar = (flags & 1) !== 0;
+    const starVariant = (flags & 2) !== 0 ? 1 : 0;
+    const hasRings = (flags & 4) !== 0;
+    const muted = (flags & 8) !== 0;
+    const solo = (flags & 16) !== 0;
+    const voiceIdx = (flags >>> 5) & 3;
+    const archIdx = (flags >>> 7) & 7;
+    const triadCode = (flags >>> 10) & 3;
+
+    if (!ARCHETYPE_ID_SET.has(archIdx)) {
+      return { ok: false, reason: "invalid_enum" };
+    }
+    const voice = VOICE_IDS[voiceIdx];
+    const triadIndex = triadCode - 1;
+
+    const maxAllowedMass = isStar ? 10.0 : isExactFigure8 ? 10.0 : MASS_MAX;
+    const minAllowedMass = isStar ? Number.MIN_VALUE : MASS_MIN;
+    if (mass < minAllowedMass || mass > maxAllowedMass) {
+      return { ok: false, reason: "out_of_range" };
+    }
+
+    let ratio = null;
+    if (tup.length >= 9 && tup[8] !== null) {
+      const rTup = tup[8];
+      if (!Array.isArray(rTup) || rTup.length !== 2) {
+        return { ok: false, reason: "invalid_primitive" };
+      }
+      if (
+        !Number.isInteger(rTup[0]) ||
+        !Number.isInteger(rTup[1]) ||
+        rTup[0] < 1 ||
+        rTup[0] > 16 ||
+        rTup[1] < 1 ||
+        rTup[1] > 16
+      ) {
+        return { ok: false, reason: "out_of_range" };
+      }
+      ratio = { p: rTup[0], q: rTup[1] };
+    }
+
+    let radiusWorld = isStar ? R_STAR_COLLISION : defaultPlanetRadiusWorld(mass);
+    if (tup.length === 10 && tup[9] !== null) {
+      if (typeof tup[9] !== "number" || !Number.isFinite(tup[9])) {
+        return { ok: false, reason: "non_finite" };
+      }
+      if (tup[9] <= 0 || tup[9] > 1.0) {
+        return { ok: false, reason: "out_of_range" };
+      }
+      radiusWorld = tup[9];
+    }
+
+    const id = isStar ? `star-${starSerial++}` : `b-${worldSerial++}`;
+    cleanBodies.push({
+      id,
+      index: i,
+      isStar,
+      starVariant,
+      archetype: archIdx,
+      triadIndex,
+      x: normalizeZero(x),
+      y: normalizeZero(y),
+      vx: normalizeZero(vx),
+      vy: normalizeZero(vy),
+      mass,
+      radiusWorld,
+      hasRings,
+      voice,
+      seed,
+      noteIndex,
+      ratio,
+      muted,
+      solo,
+    });
+  }
+
+  const check = validateBodyCollisionsAndMode(cleanBodies, presetId, physicsMode, G);
+  if (!check.ok) return check;
+
+  return {
+    ok: true,
+    value: {
+      v: 1, // canonical normalized runtime blueprint shape for engine.applyBlueprint
+      presetId,
+      physicsMode: check.resolvedMode,
+      scaleId,
+      theme,
+      title: titleCheck.value,
+      paused,
+      reversed,
+      speed,
+      simTime: normalizeZero(simTime),
+      worldExtent,
+      eps,
+      G,
+      bodies: cleanBodies,
+      secondArm,
+      dedication,
+    },
   };
 }
 
@@ -363,6 +826,10 @@ export function decodeBlueprint(raw, opts = {}) {
 
   if (!isPlainObject(parsed)) {
     return { ok: false, reason: "invalid_root" };
+  }
+
+  if (Object.hasOwn(parsed, "v") && parsed.v === 2) {
+    return decodeBlueprintV2(parsed);
   }
 
   const rootKeyCheck = checkForbiddenAndUnknownKeys(parsed, ROOT_ALLOWED_KEYS);
@@ -581,34 +1048,8 @@ export function decodeBlueprint(raw, opts = {}) {
     });
   }
 
-  // RT-S3: reject physically hostile coincident bodies or bodies inside star collision floor
-  const stars = cleanBodies.filter((b) => b.isStar);
-  for (let i = 0; i < cleanBodies.length; i += 1) {
-    const a = cleanBodies[i];
-    for (let j = i + 1; j < cleanBodies.length; j += 1) {
-      const b = cleanBodies[j];
-      const dist = Math.hypot(a.x - b.x, a.y - b.y);
-      const minSep = Math.max(1e-4, (a.radiusWorld + b.radiusWorld) * 0.5);
-      if (dist < minSep) {
-        return { ok: false, reason: "collision_invalid" };
-      }
-    }
-    if (!a.isStar && stars.length >= 1) {
-      for (let sIdx = 0; sIdx < stars.length; sIdx += 1) {
-        const ds = Math.hypot(a.x - stars[sIdx].x, a.y - stars[sIdx].y);
-        if (ds < Q_MIN_DEFAULT * 0.9) {
-          return { ok: false, reason: "collision_invalid" };
-        }
-      }
-      if (stars.length === 1 && physicsMode === "clockwork") {
-        const mu = G * (stars[0].mass + a.mass);
-        const el = cartesianToElements(a.x - stars[0].x, a.y - stars[0].y, a.vx - stars[0].vx, a.vy - stars[0].vy, mu);
-        if (!el.valid) {
-          return { ok: false, reason: "collision_invalid" };
-        }
-      }
-    }
-  }
+  const check = validateBodyCollisionsAndMode(cleanBodies, presetId, physicsMode, G);
+  if (!check.ok) return check;
 
   // Optional v1.1 secondArm validation (D-V11-4, D-V11-10, HB-01..HB-07)
   let secondArm = null;
@@ -643,8 +1084,7 @@ export function decodeBlueprint(raw, opts = {}) {
     dedication = sanitizeDedication(parsed.dedication);
   }
 
-  // Figure-8 OR 0-star custom blueprint cannot load in clockwork mode (D-3, RT-P8)
-  const resolvedMode = presetId === "figure8_waltz" || stars.length === 0 ? "gravity" : physicsMode;
+  const resolvedMode = check.resolvedMode;
 
   return {
     ok: true,

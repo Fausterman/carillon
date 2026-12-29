@@ -1628,3 +1628,197 @@ test("v1.1.1: Pristine figure8_waltz stays eps===0; adding 4th world enables eps
     assert.ok(Number.isFinite(b.x) && Number.isFinite(b.y) && Number.isFinite(b.vx) && Number.isFinite(b.vy));
   }
 });
+
+// =========================================================================
+// 9. CARILLON v1.1.2 Hotfix — Compact v=2 Blueprint Share Links (< 2,000 chars)
+// =========================================================================
+
+test("v1.1.2: Compact v=2 round-trip across all 5 presets & 24-body sky + title + dedication (< 2,000 chars)", () => {
+  for (const pid of Object.keys(PRESETS)) {
+    const engine = createEngine({ presetId: pid });
+    engine.setSecondArm({ enabled: true, angleDeg: 137.5 });
+    engine.setDedication("Pour Léon · 冬 ✦");
+    engine.togglePaused();
+    engine.setReversed(true);
+    engine.setSpeed(2);
+    const enc = engine.encodeBlueprint({
+      theme: "daylight",
+      title: "Étoile d’hiver · 冬 ✦",
+      compact: true,
+    });
+    assert.equal(enc.ok, true, `${pid} compact encode failed`);
+    assert.equal(JSON.parse(enc.json).v, 2);
+    const dec = decodeBlueprint(enc.payload);
+    assert.equal(dec.ok, true, `${pid} compact decode failed: ${dec.reason}`);
+    assert.equal(dec.value.v, 1);
+    assert.equal(dec.value.presetId, pid);
+    assert.equal(dec.value.theme, "daylight");
+    assert.equal(dec.value.title, "Étoile d’hiver · 冬 ✦");
+    assert.equal(dec.value.dedication, "Pour Léon · 冬 ✦");
+    assert.equal(dec.value.paused, true);
+    assert.equal(dec.value.reversed, true);
+    assert.equal(dec.value.speed, 2);
+    assert.deepEqual(dec.value.secondArm, { enabled: true, angleDeg: 137.5 });
+    const s0 = engine.getSnapshot();
+    assert.equal(dec.value.bodies.length, s0.bodies.length);
+    for (let i = 0; i < s0.bodies.length; i += 1) {
+      const a = s0.bodies[i];
+      const b = dec.value.bodies[i];
+      assert.ok(Math.abs(a.x - b.x) < 1e-4, `${pid} body ${i} x diff`);
+      assert.ok(Math.abs(a.y - b.y) < 1e-4, `${pid} body ${i} y diff`);
+      assert.ok(Math.abs(a.vx - b.vx) < 1e-4, `${pid} body ${i} vx diff`);
+      assert.ok(Math.abs(a.vy - b.vy) < 1e-4, `${pid} body ${i} vy diff`);
+      assert.ok(Math.abs(a.mass - b.mass) < 1e-5, `${pid} body ${i} mass diff`);
+      assert.ok(Math.abs(a.radiusWorld - b.radiusWorld) < 1e-3, `${pid} body ${i} radius diff`);
+      assert.equal(b.isStar, a.isStar);
+      assert.equal(b.starVariant, a.starVariant);
+      assert.equal(b.archetype, a.archetype);
+      assert.equal(b.triadIndex, a.triadIndex);
+      assert.equal(b.hasRings, a.hasRings);
+      assert.equal(b.voice, a.voice);
+      assert.equal(b.noteIndex, a.noteIndex);
+      assert.equal(b.muted, a.muted);
+      assert.equal(b.solo, a.solo);
+      assert.deepEqual(b.ratio, a.ratio);
+    }
+    const applied = engine.applyBlueprint(dec.value);
+    assert.equal(applied.ok, true);
+    assert.equal(applied.snapshot.paused, true);
+    assert.deepEqual(applied.snapshot.secondArm, { enabled: true, angleDeg: 137.5 });
+    assert.equal(applied.snapshot.dedication, "Pour Léon · 冬 ✦");
+  }
+
+  // 24-body maximal sky + title + dedication + Arm B strictly < 2,000 base64url chars (aiming <= 1,900)!
+  const full = createEngine({ presetId: "open_sky" });
+  for (let k = 0; k < 23; k += 1) full.quickAddBody();
+  full.updateBody("b-2", { muted: true });
+  full.updateBody("b-3", { solo: true });
+  full.setSecondArm({ enabled: true, angleDeg: 180 });
+  full.setDedication("For Mira · 冬 ✦");
+  const encFull = full.encodeBlueprint({
+    theme: "midnight",
+    title: "Full Sky",
+    compact: true,
+  });
+  assert.equal(encFull.ok, true);
+  assert.ok(
+    encFull.byteLength < 2000,
+    `24-body compact payload ${encFull.byteLength} chars >= 2000`,
+  );
+  const decFull = decodeBlueprint(encFull.payload);
+  assert.equal(decFull.ok, true, `24-body compact decode failed: ${decFull.reason}`);
+  assert.equal(decFull.value.bodies.length, 24);
+  assert.equal(decFull.value.dedication, "For Mira · 冬 ✦");
+  assert.deepEqual(decFull.value.secondArm, { enabled: true, angleDeg: 180 });
+  assert.equal(decFull.value.bodies.filter((b) => b.muted).length, 1);
+  assert.equal(decFull.value.bodies.filter((b) => b.solo).length, 1);
+  assert.equal(full.applyBlueprint(decFull.value).ok, true);
+
+  // Confirm default encodeBlueprint (without compact: true) stays v: 1 and omits v: 2 keys
+  const encDef = full.encodeBlueprint({ theme: "midnight", title: "Full Sky" });
+  assert.equal(JSON.parse(encDef.json).v, 1);
+});
+
+test("v1.1.2: Hostile compact v=2 blueprint rejection matrix & zero prototype pollution", () => {
+  const protoBefore = Object.getOwnPropertyNames(Object.prototype).sort().join(",");
+  const eng = createEngine({ presetId: "winter_solstice" });
+  const enc = eng.encodeBlueprint({ theme: "midnight", title: "Clean", compact: true });
+  const baseObj = JSON.parse(enc.json);
+  const makeBase = () => JSON.parse(enc.json);
+
+  const expectFail = (label, raw, reason = null, fmt = "json") => {
+    const r = decodeBlueprint(raw, { format: fmt });
+    assert.equal(r.ok, false, `${label} unexpectedly succeeded`);
+    if (reason) assert.equal(r.reason, reason, `${label} wrong reason: ${r.reason}`);
+    assert.equal(({}).polluted, undefined, `${label} polluted Object.prototype`);
+  };
+
+  // Prototype pollution & unknown root key
+  expectFail("V2 __proto__", `{"__proto__":{"polluted":true},${enc.json.slice(1)}`, "forbidden_key");
+  expectFail("V2 constructor", `{"constructor":{"prototype":{"polluted":true}},${enc.json.slice(1)}`, "forbidden_key");
+  expectFail("V2 extra root", JSON.stringify({ ...makeBase(), extra: 1 }), "unknown_key");
+  expectFail("V2 bad version", JSON.stringify({ ...makeBase(), v: 3 }), "unknown_key");
+
+  // Bad enum indices & root flags
+  expectFail("V2 p=5", JSON.stringify({ ...makeBase(), p: 5 }), "invalid_enum");
+  expectFail("V2 m=2", JSON.stringify({ ...makeBase(), m: 2 }), "invalid_enum");
+  expectFail("V2 s=5", JSON.stringify({ ...makeBase(), s: 5 }), "invalid_enum");
+  expectFail("V2 th=2", JSON.stringify({ ...makeBase(), th: 2 }), "invalid_enum");
+  expectFail("V2 sp=99", JSON.stringify({ ...makeBase(), sp: 99 }), "out_of_range");
+  expectFail("V2 fl=4", JSON.stringify({ ...makeBase(), fl: 4 }), "out_of_range");
+  expectFail("V2 a=14", JSON.stringify({ ...makeBase(), a: 14 }), "out_of_range");
+  expectFail("V2 a=346", JSON.stringify({ ...makeBase(), a: 346 }), "out_of_range");
+  expectFail("V2 a=1e999", enc.json.replace('"b":[', '"a":1e999,"b":['), "non_finite");
+  expectFail("V2 a='90'", JSON.stringify({ ...makeBase(), a: "90" }), "invalid_primitive");
+  expectFail("V2 ti xss", JSON.stringify({ ...makeBase(), ti: "<script>alert(1)</script>" }), "invalid_title");
+  expectFail("V2 d num", JSON.stringify({ ...makeBase(), d: 123 }), "invalid_primitive");
+  expectFail("V2 e len3", JSON.stringify({ ...makeBase(), e: [4.2, 0.02, 1] }), "invalid_primitive");
+  expectFail("V2 e bad G", JSON.stringify({ ...makeBase(), e: [4.2, 0.02, 999, 0] }), "out_of_range");
+
+  // Body tuple structure & bounds
+  {
+    const o = makeBase();
+    o.b[1] = o.b[1].slice(0, 7);
+    expectFail("V2 tuple len 7", JSON.stringify(o), "invalid_bodies");
+  }
+  {
+    const o = makeBase();
+    o.b[1].push(null, 0.04, 1);
+    expectFail("V2 tuple len 11", JSON.stringify(o), "invalid_bodies");
+  }
+  {
+    const o = makeBase();
+    o.b[1] = { not: "array" };
+    expectFail("V2 tuple obj", JSON.stringify(o), "invalid_bodies");
+  }
+  expectFail("V2 tuple NaN/Inf", enc.json.replace(`"${baseObj.b[1][0]}"`, "1e999").replace(String(baseObj.b[1][0]), "1e999"), "non_finite");
+  {
+    const o = makeBase();
+    o.b[1][4] = 0.00001; // below MASS_MIN for non-star
+    expectFail("V2 mass<MASS_MIN", JSON.stringify(o), "out_of_range");
+  }
+  {
+    const o = makeBase();
+    o.b[1][4] = 0.01; // above MASS_MAX for non-star
+    expectFail("V2 mass>MASS_MAX", JSON.stringify(o), "out_of_range");
+  }
+  {
+    const o = makeBase();
+    o.b[1][5] = 4096; // bit 12 out of range
+    expectFail("V2 flags 4096", JSON.stringify(o), "invalid_enum");
+  }
+  {
+    const o = makeBase();
+    o.b[1][5] = 5 << 7; // archetype 5 invalid
+    expectFail("V2 arch 5", JSON.stringify(o), "invalid_enum");
+  }
+  {
+    const o = makeBase();
+    o.b[1][8] = [1, 17]; // invalid ratio
+    expectFail("V2 ratio 1:17", JSON.stringify(o), "out_of_range");
+  }
+  {
+    const o = makeBase();
+    o.b[1][8] = [1, 2, 3];
+    expectFail("V2 ratio len3", JSON.stringify(o), "invalid_primitive");
+  }
+  {
+    const o = makeBase();
+    o.b[1][8] = null;
+    o.b[1][9] = 1.5;
+    expectFail("V2 radius 1.5", JSON.stringify(o), "out_of_range");
+  }
+  // > 24 bodies rejected (never truncated!)
+  {
+    const o = makeBase();
+    while (o.b.length < 25) {
+      const idx = o.b.length;
+      o.b.push([0.6 + idx * 0.14, 0.2, 0, 0.5, 0.0004, 0, 3, 1]);
+    }
+    expectFail("V2 25 bodies", JSON.stringify(o), "too_many_bodies");
+  }
+  // Truncated base64url rejected
+  expectFail("V2 truncated b64", enc.payload.slice(0, Math.floor(enc.payload.length / 2)), null, "base64url");
+
+  assert.equal(Object.getOwnPropertyNames(Object.prototype).sort().join(","), protoBefore);
+});

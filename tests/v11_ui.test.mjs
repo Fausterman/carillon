@@ -42,6 +42,7 @@ import {
   resolvePointerTarget
 } from "../src/ui/input.js";
 import { createDialogsController } from "../src/ui/dialogs.js";
+import { createEngine } from "../src/engine/engine.js";
 import { getArmDirection, clampArmBAngleDeg } from "../src/engine/meridian.js";
 import { bundleCarillon } from "../scripts/bundle.mjs";
 
@@ -588,4 +589,37 @@ test("TC-11.4.10 / TC-11.4.13 / TC-11.6.2: WAV re-entrancy, >=15s Safari Blob re
   bundleCarillon({ rootDir: ROOT_DIR, outPath });
   const hash2 = crypto.createHash("sha256").update(fs.readFileSync(outPath)).digest("hex");
   assert.equal(hash1, hash2, "dist/carillon.html rebuild must be 100% byte-deterministic");
+});
+
+// ── 9. v1.1.2 Compact Share Links Wiring & 24-Body URL Length Parity ─────────
+test("v1.1.2: src/app.js encodes share links with compact: true (v: 2) and 24-body #sky= URL stays < 2000 chars", () => {
+  const appSrc = fs.readFileSync(path.join(ROOT_DIR, "src", "app.js"), "utf8");
+  const shareFnMatch = appSrc.match(/function\s+buildShareUrlForCurrentSky\s*\([\s\S]*?\n  \}/);
+  assert.ok(shareFnMatch, "Expected buildShareUrlForCurrentSky in src/app.js");
+  assert.match(
+    shareFnMatch[0],
+    /engine\.encodeBlueprint\(\s*\{\s*[^}]*\bcompact\s*:\s*true\b[^}]*\}\s*\)/,
+    "buildShareUrlForCurrentSky must pass compact: true to engine.encodeBlueprint"
+  );
+
+  // Verify real 24-body sky + Arm B + dedication encodes < 2000 chars & round-trips via decodeBlueprint
+  const engine = createEngine({ presetId: "winter_solstice" });
+  engine.setSecondArm({ enabled: true, angleDeg: 120 });
+  engine.setDedication("For Marie on the longest winter night.");
+  while (engine.getSnapshot().bodyCount < 24) {
+    const added = engine.quickAddBody();
+    assert.equal(added.ok, true);
+  }
+  const encoded = engine.encodeBlueprint({ theme: "midnight", compact: true });
+  assert.equal(encoded.ok, true);
+  assert.ok(
+    encoded.payload.length < 2000,
+    `Expected compact 24-body share payload < 2000 chars, got ${encoded.payload.length}`
+  );
+  const decoded = engine.decodeBlueprint(encoded.payload, { format: "base64url" });
+  assert.equal(decoded.ok, true);
+  assert.equal(decoded.value.bodies.length, 24);
+  assert.equal(decoded.value.secondArm.enabled, true);
+  assert.equal(decoded.value.secondArm.angleDeg, 120);
+  assert.equal(decoded.value.dedication, "For Marie on the longest winter night.");
 });
