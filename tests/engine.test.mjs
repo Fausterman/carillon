@@ -239,12 +239,18 @@ test("RT-P1: Post-launch Galilean boost keeps total momentum 0 and barycentre an
     assert.equal(res.ok, true);
   }
   const s0 = engine.getSnapshot();
+  let totM0 = 0; let r0x = 0; let r0y = 0;
   let px = 0; let py = 0; let absP = 0;
   for (const b of s0.bodies) {
+    totM0 += b.mass;
+    r0x += b.mass * b.x;
+    r0y += b.mass * b.y;
     px += b.mass * b.vx;
     py += b.mass * b.vy;
     absP += b.mass * Math.hypot(b.vx, b.vy);
   }
+  const r0cx = r0x / totM0;
+  const r0cy = r0y / totM0;
   assert.ok(Math.hypot(px, py) < 1e-12 * Math.max(1e-9, absP), "Net momentum must be 0 after launches");
 
   // Run 50 inner periods (at r=0.95, T ≈ 5.82s -> 291s) using 4x speed
@@ -261,10 +267,12 @@ test("RT-P1: Post-launch Galilean boost keeps total momentum 0 and barycentre an
     absP += b.mass * Math.hypot(b.vx, b.vy);
   }
   assert.ok(Math.hypot(px, py) < 1e-12 * Math.max(1e-9, absP), "Momentum conserved at 0");
-  // Check RT-P1: launch 5 bodies & confirm barycentre stays anchored (zero net momentum)
-  // Note: because total mass of planets is tiny, check |r_cm| < 1e-3 * WORLD_EXTENT?
-  // Wait — actually let's print r_cm if it fails!
-  assert.ok(Math.hypot(rcx / totM, rcy / totM) < 1e-6 * WORLD_EXTENT, `Barycentre drifted: (${rcx / totM}, ${rcy / totM})`);
+  // v1.1.1: addBodyToState preserves Σ m*v = 0 without teleporting existing positions,
+  // so verify barycentre does NOT drift from its post-launch r_cm(0) over 50+ inner periods!
+  assert.ok(
+    Math.hypot(rcx / totM - r0cx, rcy / totM - r0cy) < 1e-6 * WORLD_EXTENT,
+    `Barycentre drifted: (${rcx / totM - r0cx}, ${rcy / totM - r0cy})`,
+  );
 });
 
 test("RT-P3 / D-1: Eccentric slung orbit (e=0.9, q=1.5*q_min) conserves energy < 1e-3 over 10 orbits", () => {
@@ -1520,4 +1528,103 @@ test("v1.1 HB-01..HB-14 & D-V11-3: Blueprint v1.1 round-trip, hostile matrix, V5
   assert.equal(liveAfter.bodies[1].x, liveBefore.bodies[1].x);
   assert.deepEqual(liveAfter.secondArm, liveBefore.secondArm);
   assert.equal(Object.getOwnPropertyNames(Object.prototype).sort().join(","), protoBefore);
+});
+
+// =========================================================================
+// 8. CARILLON v1.1.1 Hotfix — Figure-8 Add World (no teleport, actual mass, eps guard)
+// =========================================================================
+
+test("v1.1.1: Zero whole-sky teleport on quickAddBody/launchBody in starless figure8_waltz (with & without m=4 triad)", () => {
+  const eng = createEngine({ presetId: "figure8_waltz" });
+  const assertZeroJump = (label, beforeSnap, afterSnap) => {
+    const byId = new Map(afterSnap.bodies.map((b) => [b.id, b]));
+    for (const prev of beforeSnap.bodies) {
+      const next = byId.get(prev.id);
+      assert.ok(next, `${label} lost body ${prev.id}`);
+      assert.equal(next.x, prev.x, `${label} teleported ${prev.id}.x (${prev.x} -> ${next.x})`);
+      assert.equal(next.y, prev.y, `${label} teleported ${prev.id}.y (${prev.y} -> ${next.y})`);
+    }
+  };
+
+  // With the 3 m=4 Figure-8 bodies present
+  for (let k = 0; k < 5; k += 1) {
+    const before = eng.getSnapshot();
+    const res = k % 2 === 0
+      ? eng.quickAddBody()
+      : eng.launchBody({ x: 2.2, y: -1.4 }, { x: 0.4, y: 1.8 }, { mass: 0.002 });
+    assert.equal(res.ok, true);
+    assertZeroJump(`triad-add-${k}`, before, eng.getSnapshot());
+  }
+
+  // Without the 3 m=4 triad bodies (remaining small worlds only)
+  const triadIds = eng.getSnapshot().bodies.filter((b) => b.triadIndex >= 0).map((b) => b.id);
+  for (const id of triadIds) assert.equal(eng.removeBody(id).ok, true);
+  for (let k = 0; k < 5; k += 1) {
+    const before = eng.getSnapshot();
+    const res = k % 2 === 0
+      ? eng.quickAddBody()
+      : eng.launchBody({ x: -1.6, y: 2.1 }, { x: -0.1, y: -0.05 }, { mass: 0.001 });
+    assert.equal(res.ok, true);
+    assertZeroJump(`no-triad-add-${k}`, before, eng.getSnapshot());
+  }
+});
+
+test("v1.1.1: quickAddBody in starless figure8_waltz uses actual remaining mass (no sqrt(12/r) hypervelocity)", () => {
+  const eng = createEngine({ presetId: "figure8_waltz" });
+  const triadIds = eng.getSnapshot().bodies.map((b) => b.id);
+  for (const id of triadIds) assert.equal(eng.removeBody(id).ok, true);
+  assert.equal(eng.getSnapshot().bodyCount, 0);
+
+  // Empty sky uses gentle fallback (<< sqrt(12/r) ≈ 2.4)
+  const rEmpty = eng.quickAddBody();
+  assert.equal(rEmpty.ok, true);
+  const vEmpty = Math.hypot(rEmpty.body.vx, rEmpty.body.vy);
+  assert.ok(Math.hypot(rEmpty.body.x, rEmpty.body.y) <= WORLD_EXTENT * 0.85 + 1e-9);
+  assert.ok(vEmpty < 0.5, `Empty-sky quickAddBody speed too high: ${vEmpty}`);
+
+  // Single remaining tiny world (mass 0.0004) launches next world at gentle actual-mass speed
+  const totalM = eng.getSnapshot().bodies.reduce((sum, b) => sum + b.mass, 0);
+  const rOne = eng.quickAddBody();
+  assert.equal(rOne.ok, true);
+  const vOne = Math.hypot(rOne.body.vx, rOne.body.vy);
+  const expectedMax = Math.sqrt((1.0 * totalM) / 0.4) * 1.05;
+  assert.ok(Math.hypot(rOne.body.x, rOne.body.y) <= WORLD_EXTENT * 0.85 + 1e-9);
+  assert.ok(vOne <= expectedMax, `Single-body quickAddBody hypervelocity: ${vOne} > ${expectedMax} (totalM=${totalM})`);
+  assert.ok(vOne < 0.1, `Expected calm velocity for totalM=${totalM}, got ${vOne}`);
+});
+
+test("v1.1.1: Pristine figure8_waltz stays eps===0; adding 4th world enables eps>=0.02 & stays finite at 2x 15-body stress", () => {
+  const eng = createEngine({ presetId: "figure8_waltz" });
+  assert.equal(eng.getSnapshot().eps, 0);
+  const undoPristine = eng.captureUndoSnapshot();
+
+  // Adding a 4th world turns on gentle softening without touching Reset/Undo restorability
+  const addRes = eng.quickAddBody();
+  assert.equal(addRes.ok, true);
+  assert.ok(eng.getSnapshot().eps >= 0.02, `Expected eps >= 0.02 after 4th world, got ${eng.getSnapshot().eps}`);
+
+  // Undo & Reset both restore pristine eps === 0
+  assert.equal(eng.restoreUndoSnapshot(undoPristine).ok, true);
+  assert.equal(eng.getSnapshot().eps, 0);
+  eng.quickAddBody();
+  assert.ok(eng.getSnapshot().eps >= 0.02);
+  eng.loadPreset("figure8_waltz");
+  assert.equal(eng.getSnapshot().eps, 0);
+
+  // 15-body 2x speed stress run remains finite with zero watchdog rollbacks
+  for (let k = 0; k < 12; k += 1) {
+    assert.equal(eng.quickAddBody().ok, true);
+  }
+  assert.equal(eng.getSnapshot().bodyCount, 15);
+  assert.ok(eng.getSnapshot().eps >= 0.02);
+  eng.setSpeed(2);
+  for (let f = 0; f < 300; f += 1) {
+    const stepRes = eng.step(1 / 60, 1000 + f * (1000 / 60));
+    assert.equal(stepRes.watchdogRolledBack, false, `Watchdog rolled back at frame ${f}`);
+  }
+  const endSnap = eng.getSnapshot();
+  assert.ok(endSnap.bodies.length > 0);
+  for (const b of endSnap.bodies) {
+    assert.ok(Number.isFinite(b.x) && Number.isFinite(b.y) && Number.isFinite(b.vx) && Number.isFinite(b.vy));
+  }
 });

@@ -1133,8 +1133,16 @@ function addBodyToState(state, spec) {
   state.glide[idx] = null;
   state.count = idx + 1;
 
-  // Apply exact Galilean boost + recenter barycentre so Σ m*v = 0 and r_cm = (0,0) (RT-P1, R4)
-  applyGalileanBoost(state.x, state.y, state.vx, state.vy, state.m, state.count, true);
+  // Pristine figure8_waltz keeps exact eps = 0 for TC-1.4 5-loop closure & golden hash.
+  // Once an extra world is added/launched into figure8_waltz, activate gentle softening
+  // so piled-up N-body passes cannot trigger singular 1/r^3 slingshot explosions (v1.1.1).
+  if (state.presetId === "figure8_waltz" && state.eps < DEFAULT_EPS) {
+    state.eps = DEFAULT_EPS;
+  }
+
+  // Apply exact Galilean boost so Σ m*v = 0 WITHOUT recentering existing positions (v1.1.1):
+  // recenterPositions=true teleported every existing body on add/launch, kinking trail ribbons.
+  applyGalileanBoost(state.x, state.y, state.vx, state.vy, state.m, state.count, false);
   syncBodyNote(state, idx, null, false);
   syncAccelerationsAndPrev(state);
   if (state.physicsMode === "clockwork") {
@@ -1733,11 +1741,40 @@ export function createEngine(initialOptions = {}) {
     quickAddBody() {
       if (state.count >= MAX_BODIES) return { ok: false, reason: "sky_full" };
       const central = getCentralMassAndPos(state.x, state.y, state.m, state.isStar, state.count);
+      // In starless skies (e.g. figure8_waltz), sum actual remaining mass and anchor on
+      // barycentre clamped inside the visible sky (v1.1.1 — no hardcoded 12.0 hypervelocity!).
+      let anchorX = central.cx;
+      let anchorY = central.cy;
+      let totalM = central.mass;
+      if (central.starCount === 0) {
+        totalM = 0;
+        let mx = 0;
+        let my = 0;
+        for (let i = 0; i < state.count; i += 1) {
+          totalM += state.m[i];
+          mx += state.m[i] * state.x[i];
+          my += state.m[i] * state.y[i];
+        }
+        if (totalM > 0) {
+          anchorX = mx / totalM;
+          anchorY = my / totalM;
+          const anchorR = Math.hypot(anchorX, anchorY);
+          const maxAnchorR = state.worldExtent * 0.45;
+          if (anchorR > maxAnchorR) {
+            const s = maxAnchorR / anchorR;
+            anchorX *= s;
+            anchorY *= s;
+          }
+        } else {
+          anchorX = 0;
+          anchorY = 0;
+        }
+      }
       // Find widest free radial gap inside [0.68, 3.35] (UX_SPEC §7.4)
       const radii = [];
       for (let i = 0; i < state.count; i += 1) {
         if (!state.isStar[i]) {
-          radii.push(Math.hypot(state.x[i] - central.cx, state.y[i] - central.cy));
+          radii.push(Math.hypot(state.x[i] - anchorX, state.y[i] - anchorY));
         }
       }
       radii.sort((a, b) => a - b);
@@ -1754,10 +1791,22 @@ export function createEngine(initialOptions = {}) {
       // Keep clear of exact 12 o'clock meridian so it doesn't instant-chime on frame 0
       let angle = nextSeededRandom(state) * TWO_PI;
       if (Math.abs(Math.cos(angle)) < 0.25 && Math.sin(angle) > 0) angle += 0.6;
-      const totalM = central.starCount > 0 ? central.mass : 12.0;
-      const vCirc = Math.sqrt((state.G * totalM) / Math.max(0.4, bestMid));
-      const ox = central.cx + bestMid * Math.cos(angle);
-      const oy = central.cy + bestMid * Math.sin(angle);
+      let ox = anchorX + bestMid * Math.cos(angle);
+      let oy = anchorY + bestMid * Math.sin(angle);
+      if (central.starCount === 0) {
+        const maxSpawnR = state.worldExtent * 0.85;
+        const spawnR = Math.hypot(ox, oy);
+        if (spawnR > maxSpawnR) {
+          const s = maxSpawnR / spawnR;
+          ox *= s;
+          oy *= s;
+        }
+      }
+      const effectiveM = totalM > 0 ? totalM : 0.05;
+      const rOrb = central.starCount === 0
+        ? Math.max(0.4, Math.hypot(ox - anchorX, oy - anchorY))
+        : Math.max(0.4, bestMid);
+      const vCirc = Math.sqrt((state.G * effectiveM) / rOrb);
       const vx = -vCirc * Math.sin(angle);
       const vy = vCirc * Math.cos(angle);
       return this.launchBody({ x: ox, y: oy }, { x: vx, y: vy });
