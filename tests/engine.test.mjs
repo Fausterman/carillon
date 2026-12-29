@@ -1822,3 +1822,158 @@ test("v1.1.2: Hostile compact v=2 blueprint rejection matrix & zero prototype po
 
   assert.equal(Object.getOwnPropertyNames(Object.prototype).sort().join(","), protoBefore);
 });
+
+// =========================================================================
+// 10. CARILLON v1.1.3 Hotfix — Orbit-Preserving Planet Accretion
+// =========================================================================
+
+test("v1.1.3: Equal-mass head-on retrograde collision merges and survives 25+ sim sec in bound orbit", () => {
+  const st = allocateSimState("open_sky");
+  const r = 1.8;
+  const vCirc = Math.sqrt(1.0 / r);
+  const m = 0.0008;
+  const rad = 0.07;
+  // Equal-mass head-on retrograde pair (slightly higher |h| on body B so equal-mass tie-break picks B)
+  addBody(st, { x: r, y: -0.02, vx: 0, vy: vCirc * 0.96, mass: m, radiusWorld: rad });
+  addBody(st, { x: r, y: 0.02, vx: 0, vy: -vCirc * 1.0, mass: m, radiusWorld: rad });
+  const idA = st.ids[1];
+  const idB = st.ids[2];
+
+  const rMerge = stepSimulation(st, 0.02, 100);
+  assert.equal(rMerge.events.mergedEvents.length, 1);
+  assert.equal(rMerge.events.mergedEvents[0].keptId, idB, "Equal-mass tie-break must keep larger |h| body");
+  assert.equal(rMerge.events.mergedEvents[0].removedId, idA);
+  assert.equal(st.count, 2);
+
+  const mergedIdx = 1;
+  assert.ok(Math.abs(st.m[mergedIdx] - 2 * m) < 1e-12);
+  assert.ok(Math.abs(st.radiusWorld[mergedIdx] - Math.cbrt(2) * rad) < 1e-12);
+  // Zero net linear momentum preserved after periapsis guard Galilean boost
+  const px = st.m[0] * st.vx[0] + st.m[1] * st.vx[1];
+  const py = st.m[0] * st.vy[0] + st.m[1] * st.vy[1];
+  assert.ok(Math.hypot(px, py) < 1e-12, `Net momentum drifted: (${px}, ${py})`);
+
+  // Verify orbit stays bound and well clear of star over 25+ sim sec
+  let minDist = Infinity;
+  let wallMs = 200;
+  for (let k = 0; k < 600; k += 1) {
+    const stepRes = stepSimulation(st, 0.05, wallMs);
+    assert.equal(stepRes.events.mergedEvents.length, 0, "Merged world fell into star!");
+    assert.equal(stepRes.events.escapedEvents.length, 0, "Merged world escaped!");
+    minDist = Math.min(minDist, Math.hypot(st.x[1] - st.x[0], st.y[1] - st.y[0]));
+    wallMs += 50;
+  }
+  assert.equal(st.count, 2);
+  assert.ok(minDist >= 0.42, `Merged world approached star too closely: ${minDist} < R_STAR_SAFE (0.42)`);
+  const relV = Math.hypot(st.vx[1] - st.vx[0], st.vy[1] - st.vy[0]);
+  const distEnd = Math.hypot(st.x[1] - st.x[0], st.y[1] - st.y[0]);
+  const energyEnd = 0.5 * relV * relV - (1.0 * (st.m[0] + st.m[1])) / distEnd;
+  assert.ok(energyEnd < 0, `Expected bound orbit after merge, got E=${energyEnd}`);
+});
+
+test("v1.1.3: Unequal opposing collisions preserve heavier world's sense, shift orbit & stay clear of star", () => {
+  for (const heavySense of [1, -1]) {
+    const st = allocateSimState("open_sky");
+    const r = 2.0;
+    const vCirc = Math.sqrt(1.0 / r);
+    const mHeavy = 0.0012;
+    const mLight = 0.0006;
+    // Heavy body moves with heavySense; light body strikes head-on with opposite sense
+    addBody(st, { x: r, y: -0.02, vx: 0, vy: heavySense * vCirc * 0.95, mass: mHeavy, radiusWorld: 0.07 });
+    addBody(st, { x: r, y: 0.02, vx: 0, vy: -heavySense * vCirc * 1.15, mass: mLight, radiusWorld: 0.06 });
+    const heavyId = st.ids[1];
+    const r0 = stepSimulation(st, 0.02, 100);
+    assert.equal(r0.events.mergedEvents.length, 1);
+    assert.equal(r0.events.mergedEvents[0].keptId, heavyId);
+    assert.ok(Math.abs(st.m[1] - (mHeavy + mLight)) < 1e-12);
+
+    // Orbital angular momentum sense matches heavier parent
+    const hAfter = (st.x[1] - st.x[0]) * (st.vy[1] - st.vy[0]) - (st.y[1] - st.y[0]) * (st.vx[1] - st.vx[0]);
+    assert.equal(Math.sign(hAfter), heavySense, `Lost heavier parent sense ${heavySense}: h=${hAfter}`);
+
+    // Orbit shifted measurably from initial circular velocity
+    const vAfter = Math.hypot(st.vx[1] - st.vx[0], st.vy[1] - st.vy[0]);
+    assert.ok(Math.abs(vAfter - vCirc * 0.95) > 0.05, "Orbit did not measurably shift after accretion");
+
+    // Survives 25+ sim sec well clear of star
+    let minDist = Infinity;
+    for (let k = 0; k < 600; k += 1) {
+      const sr = stepSimulation(st, 0.05, 200 + k * 50);
+      assert.equal(sr.events.mergedEvents.length, 0);
+      minDist = Math.min(minDist, Math.hypot(st.x[1] - st.x[0], st.y[1] - st.y[0]));
+    }
+    assert.ok(minDist >= 0.42, `sense=${heavySense} minDist=${minDist} < 0.42`);
+  }
+});
+
+test("v1.1.3: Safe prograde planet-planet merger keeps exact unmodified inelastic velocity (< 1e-12)", () => {
+  const st = allocateSimState("open_sky");
+  const m1 = 0.0005;
+  const m2 = 0.0010;
+  addBody(st, { x: 2.0, y: -0.02, vx: 0.04, vy: 0.72, mass: m1, radiusWorld: 0.06 });
+  addBody(st, { x: 2.0, y: 0.02, vx: -0.03, vy: 0.68, mass: m2, radiusWorld: 0.06 });
+
+  // Independently compute exact 1-substep Velocity-Verlet pre-merge velocities (dt = 0.002s)
+  const dt = 0.002;
+  const half = 0.5 * dt;
+  const sx = Float64Array.from(st.x.subarray(0, 3));
+  const sy = Float64Array.from(st.y.subarray(0, 3));
+  const svx = Float64Array.from(st.vx.subarray(0, 3));
+  const svy = Float64Array.from(st.vy.subarray(0, 3));
+  const sm = Float64Array.from(st.m.subarray(0, 3));
+  const sax = new Float64Array(3);
+  const say = new Float64Array(3);
+  computeAccelerations(sx, sy, sm, sax, say, 3, st.G, st.eps);
+  for (let i = 0; i < 3; i += 1) {
+    svx[i] += half * sax[i];
+    svy[i] += half * say[i];
+    sx[i] += dt * svx[i];
+    sy[i] += dt * svy[i];
+  }
+  computeAccelerations(sx, sy, sm, sax, say, 3, st.G, st.eps);
+  for (let i = 0; i < 3; i += 1) {
+    svx[i] += half * sax[i];
+    svy[i] += half * say[i];
+  }
+  const expVx = (m1 * svx[1] + m2 * svx[2]) / (m1 + m2);
+  const expVy = (m1 * svy[1] + m2 * svy[2]) / (m1 + m2);
+
+  const res = stepSimulation(st, dt, 100);
+  assert.equal(res.events.mergedEvents.length, 1);
+  const vDiffExact = Math.hypot(st.vx[1] - expVx, st.vy[1] - expVy);
+  assert.ok(vDiffExact < 1e-12, `Safe prograde merge deviated from pure inelastic formula by ${vDiffExact}`);
+});
+
+test("v1.1.3: Binary Hearth head-on planet-planet collision clears both companion stars & star plunge still absorbs", () => {
+  const st = allocateSimState("binary_hearth");
+  st.physicsMode = "gravity";
+  const r = 2.45;
+  const vCirc = Math.sqrt(1.0 / r);
+  addBody(st, { x: r, y: -0.02, vx: 0, vy: vCirc, mass: 0.0005, radiusWorld: 0.07 });
+  addBody(st, { x: r, y: 0.02, vx: 0, vy: -vCirc, mass: 0.0005, radiusWorld: 0.07 });
+  const rMerge = stepSimulation(st, 0.02, 100);
+  assert.equal(rMerge.events.mergedEvents.length, 1);
+  // Confirm merged world survives 25+ sim sec clearing BOTH stars (indices 0 and 1)
+  let minStarDist = Infinity;
+  for (let k = 0; k < 600; k += 1) {
+    const sr = stepSimulation(st, 0.05, 200 + k * 50);
+    assert.equal(sr.events.mergedEvents.length, 0, "Merged world hit a binary companion star!");
+    for (let i = 0; i < st.count; i += 1) {
+      if (st.isStar[i]) continue;
+      for (let s = 0; s < st.count; s += 1) {
+        if (!st.isStar[s]) continue;
+        minStarDist = Math.min(minStarDist, Math.hypot(st.x[i] - st.x[s], st.y[i] - st.y[s]));
+      }
+    }
+  }
+  assert.ok(minStarDist >= 0.42, `Binary merged world came too close to star: ${minStarDist}`);
+
+  // Direct planet-into-star plunge still absorbs planet into star-0 (star-planet mergers unchanged)
+  const stPlunge = allocateSimState("open_sky");
+  addBody(stPlunge, { x: 0.25, y: 0, vx: -0.8, vy: 0, mass: 0.0004, radiusWorld: 0.06 });
+  const plungeRes = stepSimulation(stPlunge, 0.05, 100);
+  assert.equal(plungeRes.events.mergedEvents.length, 1);
+  assert.equal(plungeRes.events.mergedEvents[0].keptId, "star-0");
+  assert.equal(stPlunge.count, 1);
+  assert.equal(stPlunge.isStar[0], 1);
+});
