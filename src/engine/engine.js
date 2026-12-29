@@ -97,23 +97,36 @@ function nextSeededRandom(state) {
   return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
 }
 
-function getCentralMassAndPos(x, y, m, isStar, count) {
+function getCentralMassAndPos(x, y, m, isStar, count, vx = null, vy = null) {
   let starMass = 0;
   let sx = 0;
   let sy = 0;
+  let svx = 0;
+  let svy = 0;
   let starCount = 0;
   for (let i = 0; i < count; i += 1) {
     if (isStar[i]) {
       starMass += m[i];
       sx += m[i] * x[i];
       sy += m[i] * y[i];
+      if (vx && vy) {
+        svx += m[i] * vx[i];
+        svy += m[i] * vy[i];
+      }
       starCount += 1;
     }
   }
   if (starCount > 0 && starMass > 0) {
-    return { starCount, mass: starMass, cx: sx / starMass, cy: sy / starMass };
+    return {
+      starCount,
+      mass: starMass,
+      cx: sx / starMass,
+      cy: sy / starMass,
+      cvx: vx && vy ? svx / starMass : 0,
+      cvy: vx && vy ? svy / starMass : 0,
+    };
   }
-  return { starCount: 0, mass: 0, cx: 0, cy: 0 };
+  return { starCount: 0, mass: 0, cx: 0, cy: 0, cvx: 0, cvy: 0 };
 }
 
 function findReferenceBodyIndex(x, y, isStar, count) {
@@ -561,15 +574,49 @@ function swapRemoveIndex(state, idx) {
 }
 
 function mergePair(state, i, j, mergedEvents) {
-  // Preserve star identity if either body is a star (TC-1.5c)
+  const starCollision = state.isStar[i] === 1 || state.isStar[j] === 1;
+  const central = starCollision
+    ? null
+    : getCentralMassAndPos(state.x, state.y, state.m, state.isStar, state.count, state.vx, state.vy);
+
+  const specificAngMom = (idx) =>
+    (state.x[idx] - central.cx) * (state.vy[idx] - central.cvy) -
+    (state.y[idx] - central.cy) * (state.vx[idx] - central.cvx);
+
+  // Preserve star identity if either body is a star (TC-1.5c);
+  // for equal-mass planet-planet mergers in star-bearing skies, keep larger |h| (v1.1.3).
   let keep = i;
   let drop = j;
   if (state.isStar[j] && !state.isStar[i]) {
     keep = j;
     drop = i;
-  } else if (!state.isStar[i] && !state.isStar[j] && state.m[j] > state.m[i]) {
-    keep = j;
-    drop = i;
+  } else if (!starCollision) {
+    if (state.m[j] > state.m[i]) {
+      keep = j;
+      drop = i;
+    } else if (state.m[j] === state.m[i] && central.starCount > 0) {
+      if (Math.abs(specificAngMom(j)) > Math.abs(specificAngMom(i))) {
+        keep = j;
+        drop = i;
+      }
+    }
+  }
+
+  let hKeep = 0;
+  let hDrop = 0;
+  let parentBound = false;
+  if (!starCollision && central.starCount > 0) {
+    hKeep = specificAngMom(keep);
+    hDrop = specificAngMom(drop);
+    const isBound = (idx) => {
+      const rBody = Math.hypot(state.x[idx] - central.cx, state.y[idx] - central.cy);
+      if (rBody <= 1e-6) return false;
+      const vrx = state.vx[idx] - central.cvx;
+      const vry = state.vy[idx] - central.cvy;
+      const muBody = state.G * (central.mass + state.m[idx]);
+      return 0.5 * (vrx * vrx + vry * vry) - muBody / rBody < 0;
+    };
+    parentBound = isBound(keep) || isBound(drop);
   }
 
   const m1 = state.m[keep];
@@ -577,13 +624,79 @@ function mergePair(state, i, j, mergedEvents) {
   const totalM = m1 + m2;
   const cx = (m1 * state.x[keep] + m2 * state.x[drop]) / totalM;
   const cy = (m1 * state.y[keep] + m2 * state.y[drop]) / totalM;
-  const nvx = (m1 * state.vx[keep] + m2 * state.vx[drop]) / totalM;
-  const nvy = (m1 * state.vy[keep] + m2 * state.vy[drop]) / totalM;
+  let nvx = (m1 * state.vx[keep] + m2 * state.vx[drop]) / totalM;
+  let nvy = (m1 * state.vy[keep] + m2 * state.vy[drop]) / totalM;
   const rKeep = state.radiusWorld[keep];
   const rDrop = state.radiusWorld[drop];
   const newR = state.isStar[keep]
     ? rKeep
     : Math.cbrt(rKeep * rKeep * rKeep + rDrop * rDrop * rDrop);
+
+  // v1.1.3 Orbit-Preserving Planet Accretion: exact Keplerian periapsis guard for
+  // planet-planet mergers in star-bearing skies so head-on/retrograde collisions
+  // stay in a shifted orbit instead of plummeting into the star(s).
+  let guardApplied = false;
+  if (!starCollision && central.starCount > 0) {
+    const rx = cx - central.cx;
+    const ry = cy - central.cy;
+    const r = Math.hypot(rx, ry);
+    if (r > 1e-6) {
+      const urx = rx / r;
+      const ury = ry / r;
+      const utx = -ury;
+      const uty = urx;
+      const vrx = nvx - central.cvx;
+      const vry = nvy - central.cvy;
+      const vRad = vrx * urx + vry * ury;
+      const vTan = vrx * utx + vry * uty;
+      const h = r * vTan;
+      const mu = state.G * (central.mass + totalM);
+      const energy = 0.5 * (vRad * vRad + vTan * vTan) - mu / r;
+      const ecc = Math.sqrt(Math.max(0, 1 + (2 * energy * h * h) / (mu * mu)));
+      const rPeri = (h * h) / (mu * (1 + ecc));
+      let maxStarR = 0;
+      if (central.starCount >= 2) {
+        for (let k = 0; k < state.count; k += 1) {
+          if (state.isStar[k]) {
+            const ds = Math.hypot(state.x[k] - central.cx, state.y[k] - central.cy);
+            if (ds > maxStarR) maxStarR = ds;
+          }
+        }
+      }
+      // Binary systems exert quadrupole torque inside ~2.28 * a_bin (Holman & Wiegert 1999);
+      // 0.95 alone gets captured by star-0 in binary_hearth at t≈8.95s, so clear 2.3 * (2*maxStarR).
+      const baseSafe = central.starCount >= 2
+        ? Math.max(0.95, 2.3 * (2 * maxStarR), R_STAR_SAFE + newR)
+        : Math.max(0.55, R_STAR_SAFE + newR);
+      const rSafe = Math.min(baseSafe, 0.90 * r);
+
+      if (rPeri < rSafe) {
+        const sense = Math.abs(hKeep) > 1e-6
+          ? (hKeep >= 0 ? 1 : -1)
+          : (Math.abs(hDrop) > 1e-6 ? (hDrop >= 0 ? 1 : -1) : 1);
+        const rho = r / rSafe;
+        const rho2 = rho * rho;
+        const denom = rho2 - 1;
+        let vRadCapped = vRad;
+        if (parentBound) {
+          // Closed-form bound cap: E_after = rho^2/(2*(rho^2-1))*vRad^2 - mu/(r+rSafe) <= -0.10*mu/r
+          const maxEnergyDrop = mu / (r + rSafe) - 0.10 * (mu / r);
+          const vRadMaxSq = Math.max(0, (2 * denom / rho2) * maxEnergyDrop);
+          if (vRad * vRad > vRadMaxSq) {
+            vRadCapped = (vRad >= 0 ? 1 : -1) * Math.sqrt(vRadMaxSq);
+          }
+        }
+        const vTanMin = Math.sqrt(
+          Math.max(0, (2 * mu * (1 / rSafe - 1 / r) + vRadCapped * vRadCapped) / denom),
+        );
+        const sameSense = (sense > 0 && vTan >= 0) || (sense < 0 && vTan <= 0);
+        const newVTan = sameSense && Math.abs(vTan) >= vTanMin ? vTan : sense * vTanMin;
+        nvx = central.cvx + vRadCapped * urx + newVTan * utx;
+        nvy = central.cvy + vRadCapped * ury + newVTan * uty;
+        guardApplied = true;
+      }
+    }
+  }
 
   const keptId = state.ids[keep];
   const removedId = state.ids[drop];
@@ -598,6 +711,9 @@ function mergePair(state, i, j, mergedEvents) {
   swapRemoveIndex(state, drop);
   // Note: if keep was last and drop < keep, keep moved into drop index
   const newKeepIdx = keep === state.count ? drop : keep;
+  if (guardApplied) {
+    applyGalileanBoost(state.x, state.y, state.vx, state.vy, state.m, state.count, false);
+  }
   syncBodyNote(state, newKeepIdx, null, false);
   computeAccelerations(state.x, state.y, state.m, state.ax, state.ay, state.count, state.G, state.eps);
   rebaselineEnergy(state);
