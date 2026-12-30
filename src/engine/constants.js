@@ -116,3 +116,31 @@ export const WAV_DURATION_SEC = 16.0;
 export const WAV_SAMPLE_RATE = 44100;
 export const WAV_FADE_IN_SEC = 0.05;
 export const WAV_TAIL_FADE_SEC = 1.5;
+
+// CARILLON v1.2 "Living Star & Shooting Star" frozen constants (DECLO_RULINGS_V1_2 D-V12-2..D-V12-6)
+// NOTE (Trap T-1): Do NOT add "stardust" to VOICE_IDS above — v:2 packs planet voices in 2 bits!
+export const STAR_MASS_MIN = 0.40;
+export const STAR_MASS_DEFAULT = 1.00;
+export const STAR_MASS_MAX = 2.50;
+export const STAR_MASS_STEP = 0.05;
+export const STAR_BLUEPRINT_MASS_MIN = 0.20; // scaled binary 0.50 * 0.40
+export const STAR_BLUEPRINT_MASS_MAX = 2.60; // 2.50 + absorbed planets slack
+export const MAX_SHOOTING_STARS = 2;
+export const SHOOTING_STAR_MAX_LIFE_SEC = 4.5;
+export const SHOOTING_STAR_FADE_SEC = 0.6;
+export const SHOOTING_STAR_EXIT_FACTOR = 1.15;
+export const SHOOTING_STAR_AMBIENT_GRACE_SEC = 18;
+export const SHOOTING_STAR_AMBIENT_MIN_SEC = 55;
+export const SHOOTING_STAR_AMBIENT_MAX_SEC = 85;
+export const AMBIENT_COMET_GRACE_SEC = SHOOTING_STAR_AMBIENT_GRACE_SEC;
+export const AMBIENT_COMET_MIN_SEC = SHOOTING_STAR_AMBIENT_MIN_SEC;
+export const AMBIENT_COMET_MAX_SEC = SHOOTING_STAR_AMBIENT_MAX_SEC;
+export const EMPTY_SKY_PLUCK_RADII = Object.freeze([1.1, 1.8, 2.5, 3.2]);
+
+export function getStellarClass(scale) {
+  if (typeof scale !== "number" || !Number.isFinite(scale)) return "golden_sun";
+  if (scale < 0.75) return "amber_dwarf";
+  if (scale < 1.35) return "golden_sun";
+  if (scale < 2.00) return "blue_giant";
+  return "singularity";
+}

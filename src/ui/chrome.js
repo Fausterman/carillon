@@ -326,6 +326,7 @@ export function createChromeController({
   whisperSlot,
   edgeChevronsEl,
   armHandleEl = null,
+  starFocusEl = null,
   popoverLayer,
   sheetScrim,
   sheetLayer,
@@ -1942,6 +1943,64 @@ export function createChromeController({
     }
   }
 
+  // ── Transparent Keyboard Star Focus Proxy (UX_SPEC_V1_2 §3.4, NO data-chrome) ─
+  let lastStarFocusBinary = null;
+  function updateStarFocusTarget(renderer, snapshot) {
+    if (!starFocusEl || !renderer || !snapshot) return;
+    const stars = Array.isArray(snapshot.bodies) ? snapshot.bodies.filter((b) => b.isStar) : [];
+    const sheetBlocking = Boolean(openSheet || (!wideMode && latestState.inspectorOpen) || latestState.modalOpen);
+    const visible = Boolean(
+      stars.length > 0 &&
+      !latestState.contemplating &&
+      !latestState.cardVeilOpen &&
+      !sheetBlocking
+    );
+
+    if (!visible) {
+      if (!starFocusEl.hidden) {
+        starFocusEl.hidden = true;
+        starFocusEl.tabIndex = -1;
+      }
+      return;
+    }
+
+    const star0 = stars[0];
+    const starIdx = snapshot.bodies.indexOf(star0);
+    const pos = snapshot.renderPositions;
+    const wx = pos && starIdx >= 0 && pos.length >= (starIdx + 1) * 2 ? pos[starIdx * 2] : star0.x;
+    const wy = pos && starIdx >= 0 && pos.length >= (starIdx + 1) * 2 ? pos[starIdx * 2 + 1] : star0.y;
+    const sp = renderer.worldToScreen(wx, wy);
+    const proj = renderer.getProjection();
+
+    const baseR = proj && Number.isFinite(proj.skyRadius)
+      ? Math.max(10, Math.min(28, proj.skyRadius * (stars.length >= 2 ? 0.044 : 0.062)))
+      : 18;
+    const size = Math.max(44, Math.round(baseR * 2 + 12));
+    const half = Math.round(size / 2);
+
+    if (sp && Number.isFinite(sp.x) && Number.isFinite(sp.y)) {
+      starFocusEl.style.width = `${size}px`;
+      starFocusEl.style.height = `${size}px`;
+      starFocusEl.style.marginLeft = `${-half}px`;
+      starFocusEl.style.marginTop = `${-half}px`;
+      starFocusEl.style.transform = `translate3d(${sp.x.toFixed(1)}px, ${sp.y.toFixed(1)}px, 0)`;
+    }
+
+    const isBinary = stars.length >= 2;
+    if (isBinary !== lastStarFocusBinary) {
+      lastStarFocusBinary = isBinary;
+      starFocusEl.setAttribute(
+        "aria-label",
+        isBinary ? getCopy("star.target.binary_aria") : getCopy("star.target.aria")
+      );
+    }
+
+    if (starFocusEl.hidden) {
+      starFocusEl.hidden = false;
+      starFocusEl.tabIndex = 0;
+    }
+  }
+
   // ── Greeting Card Veil Chrome Suppression (UX_SPEC_V1_1 §6.1 & §3.3) ──────
   let cardRevealTimer = null;
   function setCardVeilActive(active) {
@@ -2189,6 +2248,7 @@ export function createChromeController({
     pulseWhisperSpeaker,
     updateEdgeChevrons,
     updateArmHandlePosition,
+    updateStarFocusTarget,
     closePopover,
     closeSheet,
     hasOpenPopoverOrSheet: () => Boolean(openPopover || openSheet),

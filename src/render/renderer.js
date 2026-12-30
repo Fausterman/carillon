@@ -151,6 +151,20 @@ export function createRenderer(canvas, options = {}) {
   let lastSecondArmAngleDeg = 180;
   const shimmerLimiter = createShimmerLimiter();
 
+  // Pre-allocated 12-slot ring-pluck glint pool (0.55 s normal / 0.36 s reducedMotion, zero per-frame alloc!)
+  const shootingStarGlints = new Array(12);
+  for (let i = 0; i < 12; i += 1) {
+    shootingStarGlints[i] = { worldX: 0, worldY: 0, ageSec: -1 };
+  }
+  let glintCursor = 0;
+
+  // Pre-allocated 2-slot double-tap launch cue pool (0.26 s normal / 0.15 s reducedMotion)
+  const launchCues = new Array(2);
+  for (let i = 0; i < 2; i += 1) {
+    launchCues[i] = { worldX: 0, worldY: 0, ageSec: -1 };
+  }
+  let launchCueCursor = 0;
+
   // Pre-allocated 24-slot orbital trail ring buffers (zero per-frame heap alloc!)
   const trails = new Array(MAX_BODIES);
   for (let i = 0; i < MAX_BODIES; i += 1) {
@@ -225,7 +239,9 @@ export function createRenderer(canvas, options = {}) {
     slingPointerWorld: null,
     slingCancelArmed: false,
     armHandleStateCode: 0,
-    armSnappedDetent: null
+    armSnappedDetent: null,
+    shootingStarGlints,
+    launchCues
   };
 
   function syncCanvasBackingSize(targetCanvas) {
@@ -507,7 +523,41 @@ export function createRenderer(canvas, options = {}) {
   }
 
   /**
-   * Atomically clear all orbital trail ring buffers (preset switch, reset, undo, import).
+   * Trigger a delicate 0.55 s shooting-star ring-pluck glint flare at (worldX, worldY)
+   * into the pre-allocated 12-slot ring buffer (UX_SPEC_V1_2 §4.1).
+   * @param {number} worldX
+   * @param {number} worldY
+   * @param {number} [nowMs]
+   */
+  function triggerShootingStarGlint(worldX, worldY, nowMs) {
+    void nowMs;
+    if (!Number.isFinite(worldX) || !Number.isFinite(worldY)) return;
+    const slot = shootingStarGlints[glintCursor];
+    slot.worldX = worldX;
+    slot.worldY = worldY;
+    slot.ageSec = 0;
+    glintCursor = (glintCursor + 1) % shootingStarGlints.length;
+  }
+
+  /**
+   * Trigger a brief 260 ms double-tap empty-sky launch ripple at (worldX, worldY)
+   * into the pre-allocated 2-slot cue buffer (UX_SPEC_V1_2 §4.1).
+   * @param {number} worldX
+   * @param {number} worldY
+   * @param {number} [nowMs]
+   */
+  function triggerShootingStarLaunchCue(worldX, worldY, nowMs) {
+    void nowMs;
+    if (!Number.isFinite(worldX) || !Number.isFinite(worldY)) return;
+    const slot = launchCues[launchCueCursor];
+    slot.worldX = worldX;
+    slot.worldY = worldY;
+    slot.ageSec = 0;
+    launchCueCursor = (launchCueCursor + 1) % launchCues.length;
+  }
+
+  /**
+   * Atomically clear all orbital trail ring buffers & transient shooting-star glints (preset switch, reset, undo, import).
    */
   function clearTrails() {
     for (let i = 0; i < MAX_BODIES; i += 1) {
@@ -518,6 +568,12 @@ export function createRenderer(canvas, options = {}) {
       tb.lastScreenX = NaN;
       tb.lastScreenY = NaN;
       tb.seenStamp = 0;
+    }
+    for (let i = 0; i < shootingStarGlints.length; i += 1) {
+      shootingStarGlints[i].ageSec = -1;
+    }
+    for (let i = 0; i < launchCues.length; i += 1) {
+      launchCues[i].ageSec = -1;
     }
     camera.clearHitHistory();
   }
@@ -606,6 +662,9 @@ export function createRenderer(canvas, options = {}) {
     if (snapshot && Number.isFinite(snapshot.worldExtent) && snapshot.worldExtent > 0) {
       camera.setWorldExtent(snapshot.worldExtent);
     }
+    const snapStarMassScale =
+      snapshot && Number.isFinite(snapshot.starMassScale) ? snapshot.starMassScale : 1.0;
+    camera.setStarMassScale(snapStarMassScale);
 
     // Advance camera inspector/sheet recentering tween
     camera.update(dtSec);
@@ -691,6 +750,28 @@ export function createRenderer(canvas, options = {}) {
       }
     }
 
+    // Advance shooting-star ring-pluck glints (0.55 s normal / 0.36 s reduced motion) & launch cues
+    const maxGlintAge = reducedMotion ? 0.36 : 0.55;
+    for (let i = 0; i < shootingStarGlints.length; i += 1) {
+      const g = shootingStarGlints[i];
+      if (g.ageSec >= 0) {
+        g.ageSec += pulseDt;
+        if (g.ageSec > maxGlintAge) {
+          g.ageSec = -1;
+        }
+      }
+    }
+    const maxCueAge = reducedMotion ? 0.15 : 0.26;
+    for (let i = 0; i < launchCues.length; i += 1) {
+      const lc = launchCues[i];
+      if (lc.ageSec >= 0) {
+        lc.ageSec += dtSec;
+        if (lc.ageSec > maxCueAge) {
+          lc.ageSec = -1;
+        }
+      }
+    }
+
     const proj = camera.getProjection();
     updateTrails(snapshot, proj);
 
@@ -703,7 +784,7 @@ export function createRenderer(canvas, options = {}) {
           : Number.isFinite(frameState.elapsedSec)
             ? frameState.elapsedSec * 1000
             : 0;
-      camera.recordFrame(snapshot.bodies, snapshot.renderPositions, nowMs);
+      camera.recordFrame(snapshot.bodies, snapshot.renderPositions, nowMs, snapStarMassScale);
     }
 
     // Populate zero-alloc renderCtx
@@ -893,6 +974,8 @@ export function createRenderer(canvas, options = {}) {
     setPointerNdc,
     triggerMeridianPulse,
     triggerMergeRipple,
+    triggerShootingStarGlint,
+    triggerShootingStarLaunchCue,
     clearTrails,
     render,
     screenToWorld,

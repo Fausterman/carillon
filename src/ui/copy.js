@@ -359,7 +359,69 @@ export const STRINGS_V1_1 = Object.freeze({
   "wav.filename": "carillon-{slug}-16s.wav"
 });
 
-export const ALL_STRINGS = Object.freeze({ ...STRINGS, ...STRINGS_V1_1 });
+export const STRINGS_V1_2 = Object.freeze({
+  "star.title_binary": "Binary Stars",
+  "star.title_binary.aria": "Binary Stars inspector",
+  "star.target.aria": "Star, adjust gravity and shooting stars",
+  "star.target.binary_aria": "Binary Stars, adjust gravity and shooting stars",
+  "star.target.tip": "Adjust the star\u2019s gravity or send a shooting star",
+  "star.class.label": "Stellar Class",
+  "star.class.label.aria": "Stellar Class",
+  "star.class.aria": "{starClass}, stellar class",
+  "star.class.amber_dwarf.label": "Amber Dwarf",
+  "star.class.amber_dwarf.hint": "Gentle pull, wide orbits, and unhurried time.",
+  "star.class.golden_sun.label": "Golden Sun",
+  "star.class.golden_sun.hint": "Steady pull and balanced orbits, tuned to the home beat.",
+  "star.class.blue_giant.label": "Blue Giant",
+  "star.class.blue_giant.hint": "Stronger pull that draws orbits tighter and quickens the tempo.",
+  "star.class.singularity.label": "Singularity",
+  "star.class.singularity.hint": "Deep pull around a dark core, sending worlds into swift arcs.",
+  "star.mass.label": "Star Mass",
+  "star.mass.label.aria": "Star Mass",
+  "star.mass.tip": "Change the star\u2019s pull and shift how fast worlds move",
+  "star.mass.min": "0.40\u00d7",
+  "star.mass.mid": "1.00\u00d7",
+  "star.mass.max": "2.50\u00d7",
+  "star.mass.value": "{scale}\u00d7",
+  "star.mass.value.aria": "{scale} times normal mass",
+  "star.mass.valuetext": "{scale} times normal mass, {starClass}",
+  "star.mass.reset.label": "Reset 1.0\u00d7",
+  "star.mass.reset.label.aria": "Reset 1.0\u00d7, return star mass to normal",
+  "star.mass.reset.tip": "Return the star to its normal 1.00\u00d7 mass",
+  "shooting.send.label": "Send Shooting Star",
+  "shooting.send.label.aria": "Send Shooting Star",
+  "shooting.send.tip": "Send a shooting star across the sky to strum the orbits",
+  "shooting.send.tip_paused": "Press Play to send a shooting star",
+  "shooting.send.aria_paused": "Send Shooting Star, unavailable while paused",
+  "shooting.ambient.label": "Ambient Shooting Stars",
+  "shooting.ambient.label.aria": "Ambient Shooting Stars",
+  "shooting.ambient.tip": "Let a quiet shooting star drift through every minute or so",
+  "shooting.ambient.on": "On",
+  "shooting.ambient.off": "Off",
+  "help.title": "Keyboard & Sky Guide",
+  "help.title.aria": "Keyboard and sky guide",
+  "help.close.label": "Close",
+  "help.close.label.aria": "Close help",
+  "help.section.stars": "Stars & Shooting Stars",
+  "help.shortcut.wish.key": "W",
+  "help.shortcut.wish.key.aria": "W key",
+  "help.shortcut.wish.desc": "Send a shooting star",
+  "help.gesture.shooting_star.input": "Double-tap or double-click sky",
+  "help.gesture.shooting_star.desc": "Send a shooting star nearby",
+  "help.gesture.star.input": "Tap or click the star",
+  "help.gesture.star.desc": "Adjust star gravity and shooting stars",
+  "star.toast.reset": "Star mass reset to 1.00\u00d7.",
+  "shooting.toast.paused": "Sky is paused. Press Play for shooting stars.",
+  "star.live.opened": "Star inspector open. {starClass}, {scale} times mass.",
+  "star.live.binary_opened": "Binary Stars inspector open. {starClass}, {scale} times mass.",
+  "star.live.mass_changed": "Star mass {scale} times, {starClass}.",
+  "star.live.reset": "Star mass reset to 1.00 times, Golden Sun.",
+  "shooting.live.launched": "Shooting star launched.",
+  "shooting.live.ambient_on": "Ambient shooting stars on.",
+  "shooting.live.ambient_off": "Ambient shooting stars off."
+});
+
+export const ALL_STRINGS = Object.freeze({ ...STRINGS, ...STRINGS_V1_1, ...STRINGS_V1_2 });
 
 export const DERIVED_STRINGS = Object.freeze({});
 
@@ -381,6 +443,7 @@ const MONTHS_EN = Object.freeze([
 export function getCopy(id) {
   if (Object.hasOwn(STRINGS, id)) return STRINGS[id];
   if (Object.hasOwn(STRINGS_V1_1, id)) return STRINGS_V1_1[id];
+  if (Object.hasOwn(STRINGS_V1_2, id)) return STRINGS_V1_2[id];
   if (Object.hasOwn(DERIVED_STRINGS, id)) return DERIVED_STRINGS[id];
   return "";
 }

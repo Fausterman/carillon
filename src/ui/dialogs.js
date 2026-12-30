@@ -82,10 +82,11 @@ export function createDialogsController({
   let postcardState = null;
   let shareState = null;
   let cardVeilState = null;
+  let helpState = null;
 
   function syncModalBodyClass() {
     if (typeof document !== "undefined" && document.body) {
-      const hasModal = Boolean(postcardState || (shareState && shareState.isSheet));
+      const hasModal = Boolean(postcardState || helpState || (shareState && shareState.isSheet));
       document.body.classList.toggle("has-modal-dialog", hasModal);
     }
   }
@@ -275,6 +276,7 @@ export function createDialogsController({
   function openPostcardPreview({ snapshot, copyMeta, renderer, invoker }) {
     if (postcardState) closePostcardPreview();
     if (shareState) closeSharePanel(false);
+    if (helpState) closeHelpModal(false);
     dismissNonActionInfoToast();
 
     const panel = document.createElement("div");
@@ -438,8 +440,181 @@ export function createDialogsController({
     });
   }
 
+  // ── Keyboard & Sky Guide Modal (? shortcut — UX_SPEC_V1_2 §3.3) ───────────
+  function closeHelpModal(returnFocus = true) {
+    if (!helpState) return false;
+    const { panel, cleanupTrap, invoker } = helpState;
+    helpState = null;
+    syncModalBodyClass();
+    if (cleanupTrap) cleanupTrap();
+    panel.classList.remove("is-open");
+    if (!postcardState) {
+      dialogScrim.classList.remove("is-open");
+    }
+    const delay = isReducedMotion() ? 150 : 160;
+    setTimeout(() => {
+      if (panel.parentNode) panel.parentNode.removeChild(panel);
+      if (!postcardState && !helpState) {
+        dialogScrim.hidden = true;
+      }
+    }, delay);
+    if (returnFocus && invoker && typeof invoker.focus === "function") {
+      try {
+        invoker.focus();
+      } catch {
+        // ignore
+      }
+    }
+    return true;
+  }
+
+  function openHelpModal(invoker) {
+    if (helpState) {
+      closeHelpModal(true);
+      return false;
+    }
+    if (postcardState) closePostcardPreview();
+    if (shareState) closeSharePanel(false);
+    dismissNonActionInfoToast();
+
+    const panel = document.createElement("div");
+    panel.className = "dialog-panel dialog-help";
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-modal", "true");
+    panel.setAttribute("aria-labelledby", "help-dialog-title");
+
+    const header = document.createElement("div");
+    header.className = "help-dialog-header";
+    const heading = document.createElement("h2");
+    heading.id = "help-dialog-title";
+    heading.className = "dialog-title t2-title";
+    heading.textContent = getCopy("help.title");
+
+    const closeIconBtn = document.createElement("button");
+    closeIconBtn.type = "button";
+    closeIconBtn.className = "btn-icon";
+    closeIconBtn.setAttribute("aria-label", getCopy("help.close.label.aria"));
+    closeIconBtn.appendChild(createIcon("close", 20));
+    closeIconBtn.addEventListener("click", () => closeHelpModal(true));
+
+    header.appendChild(heading);
+    header.appendChild(closeIconBtn);
+    panel.appendChild(header);
+
+    function buildHelpSection(sectionTitle, rows) {
+      const sec = document.createElement("div");
+      sec.className = "help-section";
+      if (sectionTitle) {
+        const lbl = document.createElement("span");
+        lbl.className = "t6-micro";
+        lbl.textContent = sectionTitle;
+        sec.appendChild(lbl);
+      }
+      const ul = document.createElement("ul");
+      ul.className = "help-list";
+      for (const row of rows) {
+        const li = document.createElement("li");
+        li.className = "help-row";
+        const keyEl = document.createElement("kbd");
+        keyEl.className = "help-key";
+        if (row.keyAria) {
+          const vis = document.createElement("span");
+          vis.setAttribute("aria-hidden", "true");
+          vis.textContent = row.key;
+          const sr = document.createElement("span");
+          sr.className = "sr-only";
+          sr.textContent = row.keyAria;
+          keyEl.appendChild(vis);
+          keyEl.appendChild(sr);
+        } else {
+          keyEl.textContent = row.key;
+        }
+        const descEl = document.createElement("span");
+        descEl.className = "t5-control help-desc";
+        descEl.textContent = row.desc;
+        li.appendChild(keyEl);
+        li.appendChild(descEl);
+        ul.appendChild(li);
+      }
+      sec.appendChild(ul);
+      return sec;
+    }
+
+    // Section 1: v1.2 Stars & Shooting Stars
+    panel.appendChild(
+      buildHelpSection(getCopy("help.section.stars"), [
+        {
+          key: getCopy("help.shortcut.wish.key"),
+          keyAria: getCopy("help.shortcut.wish.key.aria"),
+          desc: getCopy("help.shortcut.wish.desc")
+        },
+        {
+          key: getCopy("help.gesture.shooting_star.input"),
+          desc: getCopy("help.gesture.shooting_star.desc")
+        },
+        {
+          key: getCopy("help.gesture.star.input"),
+          desc: getCopy("help.gesture.star.desc")
+        }
+      ])
+    );
+
+    const divEl = document.createElement("div");
+    divEl.className = "share-divider";
+    divEl.setAttribute("aria-hidden", "true");
+    panel.appendChild(divEl);
+
+    // Section 2: General Playback & Sky Controls (V12-UX-01: crisp unambiguous labels)
+    panel.appendChild(
+      buildHelpSection("Playback & Sky", [
+        { key: "Space", desc: `${STRINGS["ctl.play.label"]} / ${STRINGS["ctl.pause.label"]}` },
+        { key: "1\u20135", desc: "Switch Presets" },
+        { key: "G", desc: STRINGS["ctl.mode.label"] },
+        { key: "T", desc: STRINGS["ctl.theme.label"] },
+        { key: "M", desc: "Mute / Unmute" },
+        { key: "C", desc: STRINGS["ctl.hide.label"] },
+        { key: "A", desc: STRINGS["ctl.add.label"] },
+        { key: "R", desc: STRINGS["ctl.reverse.label"] },
+        { key: "E", desc: getCopy("arm.toggle.label") },
+        { key: "[ / ]", desc: getCopy("arm.angle.label") }
+      ])
+    );
+
+    const actions = document.createElement("div");
+    actions.className = "help-dialog-actions";
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "btn-text btn-outlined";
+    closeBtn.textContent = getCopy("help.close.label");
+    closeBtn.setAttribute("aria-label", getCopy("help.close.label.aria"));
+    closeBtn.addEventListener("click", () => closeHelpModal(true));
+    actions.appendChild(closeBtn);
+    panel.appendChild(actions);
+
+    dialogLayer.appendChild(panel);
+    dialogScrim.hidden = false;
+
+    const cleanupTrap = attachFocusTrap(panel, () => closeHelpModal(true));
+    const state = {
+      panel,
+      cleanupTrap,
+      invoker: invoker || document.activeElement
+    };
+    helpState = state;
+    syncModalBodyClass();
+
+    requestAnimationFrame(() => {
+      if (helpState !== state) return;
+      dialogScrim.classList.add("is-open");
+      panel.classList.add("is-open");
+      closeBtn.focus();
+    });
+    return true;
+  }
+
   dialogScrim.addEventListener("click", () => {
     if (postcardState) closePostcardPreview();
+    if (helpState) closeHelpModal(true);
   });
 
   // ── Share Panel (Wide Popover w 360 / Compact Modal Sheet — UX_SPEC_V1_1 §5) ─
@@ -555,6 +730,7 @@ export function createDialogsController({
     }
     if (shareState) closeSharePanel(false);
     if (postcardState) closePostcardPreview();
+    if (helpState) closeHelpModal(false);
     dismissNonActionInfoToast();
 
     const wide = isWide();
@@ -1301,10 +1477,11 @@ export function createDialogsController({
   });
 
   function isAnyModalOpen() {
-    return Boolean(postcardState || shareState || cardVeilState);
+    return Boolean(postcardState || shareState || cardVeilState || helpState);
   }
 
   function closeTopModal() {
+    if (helpState) return closeHelpModal(true);
     if (postcardState) return closePostcardPreview();
     if (shareState) return closeSharePanel(true);
     if (dropVisible) return hideDropOverlay();
@@ -1318,6 +1495,8 @@ export function createDialogsController({
     flushQueuedToasts,
     openPostcardPreview,
     closePostcardPreview,
+    openHelpModal,
+    closeHelpModal,
     openSharePanel,
     closeSharePanel,
     updateShareWavState,
@@ -1328,6 +1507,7 @@ export function createDialogsController({
     hideDropOverlay,
     isAnyModalOpen,
     isPostcardOpen: () => Boolean(postcardState),
+    isHelpOpen: () => Boolean(helpState),
     isShareOpen: () => Boolean(shareState),
     isCardVeilOpen: () => Boolean(cardVeilState),
     closeTopModal,

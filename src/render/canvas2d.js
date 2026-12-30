@@ -16,10 +16,13 @@
 import {
   DAYLIGHT_PALETTE,
   MIDNIGHT_PALETTE,
+  SHOOTING_STAR_PALETTES,
   computeDefaultHarmonicRings,
+  evalStellarSpectrum,
   getBodyRadiusCss,
   getMiniSkyScale,
   getStarRadiusCss,
+  getStellarColors,
   getTrailToken,
   hexToRgba,
   mixHexRgba
@@ -920,6 +923,100 @@ function drawTrails2D(ctx, params) {
 }
 
 /**
+ * Draw Pass 3b: Musical Shooting Star Gravity-Curved Stardust Ribbons (UX_SPEC_V1_2 §4.1).
+ * Zero draw calls when shootingStars is empty (preserves TC-11.1.8 trace parity!).
+ */
+function drawShootingStarTrails2D(ctx, params) {
+  const { shootingStars, cx, cy, scale, themeMix, reducedMotion } = params;
+  if (!shootingStars || shootingStars.length === 0) return;
+
+  const isDaylight = themeMix >= 0.5;
+  const ssPal = isDaylight ? SHOOTING_STAR_PALETTES.daylight : SHOOTING_STAR_PALETTES.midnight;
+  const maxPts = reducedMotion ? 16 : 32;
+  const headWidthCss = isDaylight ? 2.6 : 3.2;
+
+  ctx.save();
+  ctx.globalCompositeOperation = isDaylight ? "source-over" : "lighter";
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  for (let c = 0; c < shootingStars.length; c += 1) {
+    const s = shootingStars[c];
+    if (!s || !(s.fadeAlpha > 0.002)) continue;
+    const rawTrail = Array.isArray(s.trail) ? s.trail : [];
+    const pts = [];
+    if (Number.isFinite(s.x) && Number.isFinite(s.y)) {
+      pts.push({ x: s.x, y: s.y });
+    }
+    for (let k = rawTrail.length - 1; k >= 0 && pts.length < maxPts; k -= 1) {
+      const pt = rawTrail[k];
+      if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
+      if (pts.length > 0 && Math.hypot(pt.x - pts[pts.length - 1].x, pt.y - pts[pts.length - 1].y) < 1e-6) continue;
+      pts.push(pt);
+    }
+    const nPts = pts.length;
+    if (nPts < 2) continue;
+
+    const fade = Math.max(0, Math.min(1, s.fadeAlpha));
+    const buckets = 8;
+    for (let bk = 0; bk < buckets; bk += 1) {
+      const i0 = Math.floor((bk * (nPts - 1)) / buckets);
+      const i1 = Math.floor(((bk + 1) * (nPts - 1)) / buckets);
+      if (i1 <= i0) continue;
+
+      const sMid = ((i0 + i1) * 0.5) / Math.max(nPts - 1, 1);
+      const widthCss = 0.3 + (headWidthCss - 0.3) * Math.pow(Math.max(0, 1 - sMid), 1.35);
+
+      let strokeColor;
+      let alpha;
+      if (!isDaylight) {
+        if (sMid < 0.35) {
+          const t = sMid / 0.35;
+          alpha = (0.92 + (0.56 - 0.92) * t) * fade;
+          strokeColor = mixHexRgba(ssPal.tailHead.hex, ssPal.tailMid.hex, t, alpha);
+        } else if (sMid < 0.75) {
+          const t = (sMid - 0.35) / 0.40;
+          alpha = (0.56 + (0.18 - 0.56) * t) * fade;
+          strokeColor = mixHexRgba(ssPal.tailMid.hex, ssPal.tailFar.hex, t, alpha);
+        } else {
+          const t = (sMid - 0.75) / 0.25;
+          alpha = 0.18 * (1 - t) * fade;
+          strokeColor = hexToRgba(ssPal.tailFar.hex, alpha);
+        }
+      } else {
+        if (sMid < 0.35) {
+          const t = sMid / 0.35;
+          alpha = (0.78 + (0.44 - 0.78) * t) * fade;
+          strokeColor = mixHexRgba(ssPal.tailHead.hex, ssPal.tailMid.hex, t, alpha);
+        } else if (sMid < 0.75) {
+          const t = (sMid - 0.35) / 0.40;
+          alpha = (0.44 + (0.14 - 0.44) * t) * fade;
+          strokeColor = mixHexRgba(ssPal.tailMid.hex, ssPal.tailFar.hex, t, alpha);
+        } else {
+          const t = (sMid - 0.75) / 0.25;
+          alpha = 0.14 * (1 - t) * fade;
+          strokeColor = hexToRgba(ssPal.tailFar.hex, alpha);
+        }
+      }
+      if (alpha <= 0.004) continue;
+
+      ctx.beginPath();
+      for (let k = i0; k <= i1; k += 1) {
+        const sx = cx + pts[k].x * scale;
+        const sy = cy - pts[k].y * scale;
+        if (k === i0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      ctx.lineWidth = widthCss;
+      ctx.strokeStyle = strokeColor;
+      ctx.stroke();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
  * Draw Pass 4: Sling Dashed Brass Preview Arc, Throw Cord, Origin Reticle & Markers.
  */
 function drawSlingPreview2D(ctx, params) {
@@ -1107,91 +1204,229 @@ function drawSlingPreview2D(ctx, params) {
 }
 
 /**
- * Draw Pass 5: Central Star(s) Outer Corona (Midnight) / Amber Wash + 16 Sunbeams (Daylight).
+ * Draw Pass 5: Central Star(s) Outer Corona (Midnight) / Amber Wash + Engraved Sunbeams / Eclipse Arcs (Daylight).
+ * At starMassScale === 1.00, executes exact v1.1.3 Canvas 2D draw calls (TC-11.1.8 zero drift!).
  */
 function drawStarsCorona2D(ctx, params) {
-  const { stars, cx, cy, scale, skyRadius, themeMix, sunRotRad } = params;
+  const { stars, cx, cy, scale, skyRadius, themeMix, sunRotRad, starMassScale = 1.0, timeSec = 0, reducedMotion = false } = params;
   if (!stars || stars.length === 0) return;
 
   const isDaylight = themeMix >= 0.5;
   const starCount = stars.length;
+  const spec = evalStellarSpectrum(starMassScale);
+  const isDefaultSun = spec.dwarfT === 0 && spec.giantT === 0 && spec.collapseT === 0;
 
   for (let k = 0; k < starCount; k += 1) {
     const st = stars[k];
     const sx = cx + st.wx * scale;
     const sy = cy - st.wy * scale;
     const variant = st.variant === 1 ? 1 : 0;
-    const rStar = getStarRadiusCss(skyRadius, starCount, variant);
+    const rStar = getStarRadiusCss(skyRadius, starCount, variant, starMassScale);
 
     ctx.save();
     if (!isDaylight) {
-      // Midnight 3-stop bounded additive corona (<= 5.2 * R_star, zero alpha by 4.4 * R_star)
-      const sp = variant === 1 ? MIDNIGHT_PALETTE.sunB : MIDNIGHT_PALETTE.sunA;
       ctx.globalCompositeOperation = "lighter";
-      const cg = ctx.createRadialGradient(sx, sy, rStar * 0.9, sx, sy, rStar * 4.6);
-      cg.addColorStop(0.0, hexToRgba(sp.corona1.hex, 0.72));
-      cg.addColorStop(0.18, hexToRgba(sp.corona2.hex, 0.32));
-      cg.addColorStop(0.55, hexToRgba(sp.corona3.hex, 0.095));
-      cg.addColorStop(0.95, hexToRgba(sp.corona3.hex, 0));
-      cg.addColorStop(1.0, hexToRgba(sp.corona3.hex, 0));
-      ctx.fillStyle = cg;
-      ctx.beginPath();
-      ctx.arc(sx, sy, rStar * 4.6, 0, Math.PI * 2);
-      ctx.fill();
-    } else {
-      // Daylight Atelier: amber watercolor wash + 16/12 alternating engraved sunbeams
-      const sp = variant === 1 ? DAYLIGHT_PALETTE.sunB : DAYLIGHT_PALETTE.sunA;
-
-      const wg = ctx.createRadialGradient(sx, sy, rStar * 0.85, sx, sy, rStar * 3.6);
-      wg.addColorStop(0.0, hexToRgba(sp.wash.hex, 0.22));
-      wg.addColorStop(0.55, hexToRgba(sp.wash.hex, 0.08));
-      wg.addColorStop(1.0, hexToRgba(sp.wash.hex, 0));
-      ctx.fillStyle = wg;
-      ctx.beginPath();
-      ctx.arc(sx, sy, rStar * 3.6, 0, Math.PI * 2);
-      ctx.fill();
-
-      const nRays = variant === 1 ? 12 : 16;
-      ctx.translate(sx, sy);
-      ctx.rotate(-sunRotRad);
-      for (let rIdx = 0; rIdx < nRays; rIdx += 1) {
-        const a = (rIdx / nRays) * Math.PI * 2;
-        ctx.save();
-        ctx.rotate(a);
-        if (rIdx % 2 === 0) {
-          const r0 = rStar * 1.04;
-          const r1 = rStar * 2.10;
-          const hw = rStar * 0.095;
+      if (isDefaultSun) {
+        // Exact v1.1.3 Golden Sun corona (TC-11.1.8 byte-identical trace)
+        const sp = variant === 1 ? MIDNIGHT_PALETTE.sunB : MIDNIGHT_PALETTE.sunA;
+        const cg = ctx.createRadialGradient(sx, sy, rStar * 0.9, sx, sy, rStar * 4.6);
+        cg.addColorStop(0.0, hexToRgba(sp.corona1.hex, 0.72));
+        cg.addColorStop(0.18, hexToRgba(sp.corona2.hex, 0.32));
+        cg.addColorStop(0.55, hexToRgba(sp.corona3.hex, 0.095));
+        cg.addColorStop(0.95, hexToRgba(sp.corona3.hex, 0));
+        cg.addColorStop(1.0, hexToRgba(sp.corona3.hex, 0));
+        ctx.fillStyle = cg;
+        ctx.beginPath();
+        ctx.arc(sx, sy, rStar * 4.6, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        const sc = getStellarColors("midnight", variant, starMassScale);
+        const stdVis = 1.0 - spec.collapseT;
+        if (stdVis > 0.01) {
+          const outerR = Math.min(5.2, 4.6 * spec.coronaScale) * rStar;
+          const cg = ctx.createRadialGradient(sx, sy, rStar * 0.9, sx, sy, outerR);
+          cg.addColorStop(0.0, hexToRgba(sc.corona1, 0.72 * stdVis));
+          cg.addColorStop(0.18, hexToRgba(sc.corona2, 0.32 * stdVis));
+          cg.addColorStop(0.55, hexToRgba(sc.corona3, 0.095 * stdVis));
+          cg.addColorStop(0.95, hexToRgba(sc.corona3, 0));
+          cg.addColorStop(1.0, hexToRgba(sc.corona3, 0));
+          ctx.fillStyle = cg;
           ctx.beginPath();
-          ctx.moveTo(r0, -hw);
-          ctx.lineTo(r1, 0);
-          ctx.lineTo(r0, hw);
-          ctx.closePath();
-          ctx.fillStyle = hexToRgba(sp.rayEven.hex, 0.56);
+          ctx.arc(sx, sy, outerR, 0, Math.PI * 2);
           ctx.fill();
-          ctx.beginPath();
-          ctx.moveTo(r0, 0);
-          ctx.lineTo(r1 * 0.96, 0);
-          ctx.strokeStyle = hexToRgba(sp.raySpine.hex, 0.65);
-          ctx.lineWidth = 0.65;
-          ctx.stroke();
-        } else {
-          const r0 = rStar * 1.04;
-          const r1 = rStar * 1.62;
-          const rm = (r0 + r1) * 0.5;
-          const hw = rStar * 0.08;
-          ctx.beginPath();
-          ctx.moveTo(r0, -hw);
-          ctx.quadraticCurveTo(rm, -hw * 1.15, r1, 0);
-          ctx.quadraticCurveTo(rm, hw * 0.35, r0, hw);
-          ctx.closePath();
-          ctx.fillStyle = hexToRgba(sp.rayOdd.hex, 0.50);
-          ctx.fill();
-          ctx.strokeStyle = hexToRgba(sp.rayEven.hex, 0.45);
-          ctx.lineWidth = 0.60;
-          ctx.stroke();
         }
-        ctx.restore();
+        if (spec.collapseT > 0.001) {
+          // Midnight Singularity: tight photon halo + relativistic Doppler accretion shimmer
+          const sg = sc.singularity;
+          const cT = spec.collapseT;
+          const pg = ctx.createRadialGradient(sx, sy, rStar * 0.95, sx, sy, rStar * 3.8);
+          pg.addColorStop(0.0, hexToRgba(sg.photonCore.hex, (0.85 + 0.12 * spec.singDepth) * cT));
+          pg.addColorStop(0.12, hexToRgba(sg.photonRim.hex, 0.56 * cT));
+          pg.addColorStop(0.42, hexToRgba(sg.accretion.hex, 0.24 * cT));
+          pg.addColorStop(0.75, hexToRgba(sg.outerVeil.hex, 0.10 * cT));
+          pg.addColorStop(1.0, hexToRgba(sg.outerVeil.hex, 0));
+          ctx.fillStyle = pg;
+          ctx.beginPath();
+          ctx.arc(sx, sy, rStar * 3.8, 0, Math.PI * 2);
+          ctx.fill();
+
+          const spin = reducedMotion ? 0 : timeSec * 0.42;
+          const accRadii = [1.28, 1.62, 2.02];
+          const accAlphas = [0.46, 0.30, 0.18];
+          for (let aIdx = 0; aIdx < accRadii.length; aIdx += 1) {
+            const rot = spin * (1 - 0.18 * aIdx) + aIdx * 1.9;
+            ctx.beginPath();
+            ctx.arc(sx, sy, rStar * accRadii[aIdx], rot - 1.15, rot + 0.95);
+            ctx.strokeStyle = hexToRgba(sg.accretion.hex, accAlphas[aIdx] * cT);
+            ctx.lineWidth = aIdx === 0 ? 2.0 : 1.25;
+            ctx.stroke();
+          }
+        }
+      }
+    } else {
+      // Daylight Atelier
+      if (isDefaultSun) {
+        // Exact v1.1.3 Golden Sun watercolor wash + 16/12 engraved sunbeams (TC-11.1.8 parity)
+        const sp = variant === 1 ? DAYLIGHT_PALETTE.sunB : DAYLIGHT_PALETTE.sunA;
+        const wg = ctx.createRadialGradient(sx, sy, rStar * 0.85, sx, sy, rStar * 3.6);
+        wg.addColorStop(0.0, hexToRgba(sp.wash.hex, 0.22));
+        wg.addColorStop(0.55, hexToRgba(sp.wash.hex, 0.08));
+        wg.addColorStop(1.0, hexToRgba(sp.wash.hex, 0));
+        ctx.fillStyle = wg;
+        ctx.beginPath();
+        ctx.arc(sx, sy, rStar * 3.6, 0, Math.PI * 2);
+        ctx.fill();
+
+        const nRays = variant === 1 ? 12 : 16;
+        ctx.translate(sx, sy);
+        ctx.rotate(-sunRotRad);
+        for (let rIdx = 0; rIdx < nRays; rIdx += 1) {
+          const a = (rIdx / nRays) * Math.PI * 2;
+          ctx.save();
+          ctx.rotate(a);
+          if (rIdx % 2 === 0) {
+            const r0 = rStar * 1.04;
+            const r1 = rStar * 2.10;
+            const hw = rStar * 0.095;
+            ctx.beginPath();
+            ctx.moveTo(r0, -hw);
+            ctx.lineTo(r1, 0);
+            ctx.lineTo(r0, hw);
+            ctx.closePath();
+            ctx.fillStyle = hexToRgba(sp.rayEven.hex, 0.56);
+            ctx.fill();
+            ctx.beginPath();
+            ctx.moveTo(r0, 0);
+            ctx.lineTo(r1 * 0.96, 0);
+            ctx.strokeStyle = hexToRgba(sp.raySpine.hex, 0.65);
+            ctx.lineWidth = 0.65;
+            ctx.stroke();
+          } else {
+            const r0 = rStar * 1.04;
+            const r1 = rStar * 1.62;
+            const rm = (r0 + r1) * 0.5;
+            const hw = rStar * 0.08;
+            ctx.beginPath();
+            ctx.moveTo(r0, -hw);
+            ctx.quadraticCurveTo(rm, -hw * 1.15, r1, 0);
+            ctx.quadraticCurveTo(rm, hw * 0.35, r0, hw);
+            ctx.closePath();
+            ctx.fillStyle = hexToRgba(sp.rayOdd.hex, 0.50);
+            ctx.fill();
+            ctx.strokeStyle = hexToRgba(sp.rayEven.hex, 0.45);
+            ctx.lineWidth = 0.60;
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+      } else {
+        const sc = getStellarColors("daylight", variant, starMassScale);
+        const sg = sc.singularity;
+        const washHex = spec.collapseT > 0.5 ? sg.arcWash.hex : sc.wash;
+        const wg = ctx.createRadialGradient(sx, sy, rStar * 0.85, sx, sy, rStar * 3.4);
+        wg.addColorStop(0.0, hexToRgba(washHex, 0.22));
+        wg.addColorStop(0.55, hexToRgba(washHex, 0.08));
+        wg.addColorStop(1.0, hexToRgba(washHex, 0));
+        ctx.fillStyle = wg;
+        ctx.beginPath();
+        ctx.arc(sx, sy, rStar * 3.4, 0, Math.PI * 2);
+        ctx.fill();
+
+        const rayVis = 1.0 - spec.collapseT;
+        if (rayVis > 0.01) {
+          const nRays = variant === 1 ? 12 : 16;
+          const rEvenTip = rStar * (1.06 + (2.10 - 1.06) * spec.rayScale);
+          const rOddTip = rStar * (1.06 + (1.62 - 1.06) * spec.rayScale);
+          ctx.save();
+          ctx.translate(sx, sy);
+          ctx.rotate(-sunRotRad);
+          for (let rIdx = 0; rIdx < nRays; rIdx += 1) {
+            const a = (rIdx / nRays) * Math.PI * 2;
+            ctx.save();
+            ctx.rotate(a);
+            if (rIdx % 2 === 0) {
+              const r0 = rStar * 1.04;
+              const hw = rStar * 0.095;
+              ctx.beginPath();
+              ctx.moveTo(r0, -hw);
+              ctx.lineTo(rEvenTip, 0);
+              ctx.lineTo(r0, hw);
+              ctx.closePath();
+              ctx.fillStyle = hexToRgba(sc.rayEven, 0.56 * rayVis);
+              ctx.fill();
+              ctx.beginPath();
+              ctx.moveTo(r0, 0);
+              ctx.lineTo(rEvenTip * 0.96, 0);
+              ctx.strokeStyle = hexToRgba(sc.raySpine, 0.65 * rayVis);
+              ctx.lineWidth = 0.65;
+              ctx.stroke();
+            } else {
+              const r0 = rStar * 1.04;
+              const rm = (r0 + rOddTip) * 0.5;
+              const hw = rStar * 0.08;
+              ctx.beginPath();
+              ctx.moveTo(r0, -hw);
+              ctx.quadraticCurveTo(rm, -hw * 1.15, rOddTip, 0);
+              ctx.quadraticCurveTo(rm, hw * 0.35, r0, hw);
+              ctx.closePath();
+              ctx.fillStyle = hexToRgba(sc.rayOdd, 0.50 * rayVis);
+              ctx.fill();
+              ctx.strokeStyle = hexToRgba(sc.rayEven, 0.45 * rayVis);
+              ctx.lineWidth = 0.60;
+              ctx.stroke();
+            }
+            ctx.restore();
+          }
+          ctx.restore();
+        }
+
+        // Daylight Singularity: Total Solar Eclipse 3 concentric broken engraved accretion arcs + diamond-ring glint
+        if (spec.collapseT > 0.001) {
+          const cT = spec.collapseT;
+          const rotEc = reducedMotion ? 0 : timeSec * 0.18;
+          const arcRadii = [1.24, 1.56, 1.94];
+          const arcAlphas = [0.46, 0.34, 0.22];
+          const arcOffsets = [0.35, 2.25, 4.40];
+          ctx.lineWidth = 0.85;
+          for (let aIdx = 0; aIdx < 3; aIdx += 1) {
+            const baseA = rotEc * (1 - 0.18 * aIdx) - arcOffsets[aIdx];
+            ctx.strokeStyle = hexToRgba(sg.arcPrimary.hex, arcAlphas[aIdx] * cT);
+            ctx.beginPath();
+            ctx.arc(sx, sy, rStar * arcRadii[aIdx], baseA + 0.25, baseA + 2.52);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(sx, sy, rStar * arcRadii[aIdx], baseA + 3.42, baseA + 5.62);
+            ctx.stroke();
+          }
+          // Upper-left diamond-ring specular pinpoint (Canvas 2D +y DOWN -> -2.35 rad!)
+          const gx = sx + Math.cos(-2.35) * rStar * 1.08;
+          const gy = sy + Math.sin(-2.35) * rStar * 1.08;
+          drawAstroidStar(ctx, gx, gy, 5.5, sg.photonRim.hex, 0.78 * cT);
+          ctx.beginPath();
+          ctx.arc(gx, gy, 1.8, 0, Math.PI * 2);
+          ctx.fillStyle = hexToRgba(sg.photonCore.hex, 0.92 * cT);
+          ctx.fill();
+        }
       }
     }
     ctx.restore();
@@ -1199,79 +1434,185 @@ function drawStarsCorona2D(ctx, params) {
 }
 
 /**
- * Draw Pass 7: Central Star(s) Photosphere Disc (Midnight Plasma / Daylight Gilded Brass).
+ * Draw Pass 7: Central Star(s) Photosphere Disc (Midnight Plasma / Daylight Gilded Brass / Singularity Eclipse).
+ * At starMassScale === 1.00, executes exact v1.1.3 Canvas 2D draw calls (TC-11.1.8 zero drift!).
  */
 function drawStarsPhotosphere2D(ctx, params) {
-  const { stars, cx, cy, scale, skyRadius, themeMix, plasmaTimeSec, reducedMotion } = params;
+  const { stars, cx, cy, scale, skyRadius, themeMix, plasmaTimeSec, reducedMotion, starMassScale = 1.0 } = params;
   if (!stars || stars.length === 0) return;
 
   const isDaylight = themeMix >= 0.5;
   const starCount = stars.length;
+  const spec = evalStellarSpectrum(starMassScale);
+  const isDefaultSun = spec.dwarfT === 0 && spec.giantT === 0 && spec.collapseT === 0;
 
   for (let k = 0; k < starCount; k += 1) {
     const st = stars[k];
     const sx = cx + st.wx * scale;
     const sy = cy - st.wy * scale;
     const variant = st.variant === 1 ? 1 : 0;
-    const rStar = getStarRadiusCss(skyRadius, starCount, variant);
+    const rStar = getStarRadiusCss(skyRadius, starCount, variant, starMassScale);
 
     ctx.save();
     if (!isDaylight) {
-      const sp = variant === 1 ? MIDNIGHT_PALETTE.sunB : MIDNIGHT_PALETTE.sunA;
-      ctx.beginPath();
-      ctx.arc(sx, sy, rStar, 0, Math.PI * 2);
-      ctx.clip();
-
-      const pg = ctx.createRadialGradient(sx, sy, 0, sx, sy, rStar);
-      pg.addColorStop(0.0, sp.core.hex);
-      pg.addColorStop(0.35, sp.core.hex);
-      pg.addColorStop(0.68, sp.mid.hex);
-      pg.addColorStop(0.93, sp.limb.hex);
-      pg.addColorStop(1.0, sp.flare.hex);
-      ctx.fillStyle = pg;
-      ctx.fillRect(sx - rStar, sy - rStar, rStar * 2, rStar * 2);
-
-      // 7 gently orbiting granulation cells
-      const t = plasmaTimeSec * (reducedMotion ? 0.04 : 0.35);
-      for (let c = 0; c < 7; c += 1) {
-        const ang = (c / 7) * Math.PI * 2 + t * (0.4 + (c % 3) * 0.22);
-        const rad = rStar * (0.22 + (c % 3) * 0.20);
-        const gx = sx + Math.cos(ang) * rad;
-        const gy = sy + Math.sin(ang) * rad;
-        const gr = rStar * (0.28 + (c % 2) * 0.14);
-        const cellG = ctx.createRadialGradient(gx, gy, 0, gx, gy, gr);
-        const cellHex = c % 2 === 0 ? sp.core.hex : sp.flare.hex;
-        cellG.addColorStop(0, hexToRgba(cellHex, c % 2 === 0 ? 0.28 : 0.20));
-        cellG.addColorStop(1, hexToRgba(cellHex, 0));
-        ctx.fillStyle = cellG;
+      if (isDefaultSun) {
+        const sp = variant === 1 ? MIDNIGHT_PALETTE.sunB : MIDNIGHT_PALETTE.sunA;
         ctx.beginPath();
-        ctx.arc(gx, gy, gr, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.arc(sx, sy, rStar, 0, Math.PI * 2);
+        ctx.clip();
+
+        const pg = ctx.createRadialGradient(sx, sy, 0, sx, sy, rStar);
+        pg.addColorStop(0.0, sp.core.hex);
+        pg.addColorStop(0.35, sp.core.hex);
+        pg.addColorStop(0.68, sp.mid.hex);
+        pg.addColorStop(0.93, sp.limb.hex);
+        pg.addColorStop(1.0, sp.flare.hex);
+        ctx.fillStyle = pg;
+        ctx.fillRect(sx - rStar, sy - rStar, rStar * 2, rStar * 2);
+
+        // 7 gently orbiting granulation cells
+        const t = plasmaTimeSec * (reducedMotion ? 0.04 : 0.35);
+        for (let c = 0; c < 7; c += 1) {
+          const ang = (c / 7) * Math.PI * 2 + t * (0.4 + (c % 3) * 0.22);
+          const rad = rStar * (0.22 + (c % 3) * 0.20);
+          const gx = sx + Math.cos(ang) * rad;
+          const gy = sy + Math.sin(ang) * rad;
+          const gr = rStar * (0.28 + (c % 2) * 0.14);
+          const cellG = ctx.createRadialGradient(gx, gy, 0, gx, gy, gr);
+          const cellHex = c % 2 === 0 ? sp.core.hex : sp.flare.hex;
+          cellG.addColorStop(0, hexToRgba(cellHex, c % 2 === 0 ? 0.28 : 0.20));
+          cellG.addColorStop(1, hexToRgba(cellHex, 0));
+          ctx.fillStyle = cellG;
+          ctx.beginPath();
+          ctx.arc(gx, gy, gr, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else {
+        const sc = getStellarColors("midnight", variant, starMassScale);
+        const sg = sc.singularity;
+        const stdVis = 1.0 - spec.collapseT;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(sx, sy, rStar, 0, Math.PI * 2);
+        ctx.clip();
+
+        if (stdVis > 0.01) {
+          const pg = ctx.createRadialGradient(sx, sy, 0, sx, sy, rStar);
+          pg.addColorStop(0.0, sc.core);
+          pg.addColorStop(0.35, sc.core);
+          pg.addColorStop(0.68, sc.mid);
+          pg.addColorStop(0.93, sc.limb);
+          pg.addColorStop(1.0, sc.flare);
+          ctx.fillStyle = pg;
+          ctx.fillRect(sx - rStar, sy - rStar, rStar * 2, rStar * 2);
+        }
+
+        if (spec.collapseT > 0.001) {
+          // Midnight Singularity: obsidian event horizon core (#03050A)
+          const hg = ctx.createRadialGradient(sx, sy, 0, sx, sy, rStar);
+          hg.addColorStop(0.0, hexToRgba(sg.mid.hex, spec.collapseT));
+          hg.addColorStop(0.80, hexToRgba(sg.core.hex, spec.collapseT));
+          hg.addColorStop(1.0, hexToRgba(sg.limb.hex, spec.collapseT));
+          ctx.fillStyle = hg;
+          ctx.fillRect(sx - rStar, sy - rStar, rStar * 2, rStar * 2);
+        }
+        ctx.restore();
+
+        if (spec.collapseT > 0.001) {
+          // Razor-sharp gold-white photon ring (#FFF6DC -> #F4C872)
+          ctx.beginPath();
+          ctx.arc(sx, sy, rStar * 0.96, 0, Math.PI * 2);
+          ctx.strokeStyle = hexToRgba(sg.photonRim.hex, 0.85 * spec.collapseT);
+          ctx.lineWidth = Math.max(2.2, rStar * 0.12);
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.arc(sx, sy, rStar * 0.96, 0, Math.PI * 2);
+          ctx.strokeStyle = hexToRgba(sg.photonCore.hex, (0.88 + 0.12 * spec.singDepth) * spec.collapseT);
+          ctx.lineWidth = Math.max(1.2, rStar * 0.06);
+          ctx.stroke();
+        }
       }
     } else {
-      const sp = variant === 1 ? DAYLIGHT_PALETTE.sunB : DAYLIGHT_PALETTE.sunA;
-      const dg = ctx.createRadialGradient(sx - rStar * 0.28, sy - rStar * 0.28, rStar * 0.08, sx, sy, rStar);
-      dg.addColorStop(0.0, sp.spec.hex);
-      dg.addColorStop(0.55, sp.body.hex);
-      dg.addColorStop(1.0, sp.limb.hex);
-      ctx.beginPath();
-      ctx.arc(sx, sy, rStar, 0, Math.PI * 2);
-      ctx.fillStyle = dg;
-      ctx.fill();
+      if (isDefaultSun) {
+        const sp = variant === 1 ? DAYLIGHT_PALETTE.sunB : DAYLIGHT_PALETTE.sunA;
+        const dg = ctx.createRadialGradient(sx - rStar * 0.28, sy - rStar * 0.28, rStar * 0.08, sx, sy, rStar);
+        dg.addColorStop(0.0, sp.spec.hex);
+        dg.addColorStop(0.55, sp.body.hex);
+        dg.addColorStop(1.0, sp.limb.hex);
+        ctx.beginPath();
+        ctx.arc(sx, sy, rStar, 0, Math.PI * 2);
+        ctx.fillStyle = dg;
+        ctx.fill();
 
-      // Inner bevel ring (0.80 * R_star)
-      ctx.beginPath();
-      ctx.arc(sx, sy, rStar * 0.80, 0, Math.PI * 2);
-      ctx.strokeStyle = hexToRgba(DAYLIGHT_PALETTE.brassStrong.hex, 0.42);
-      ctx.lineWidth = 0.75;
-      ctx.stroke();
+        // Inner bevel ring (0.80 * R_star)
+        ctx.beginPath();
+        ctx.arc(sx, sy, rStar * 0.80, 0, Math.PI * 2);
+        ctx.strokeStyle = hexToRgba(DAYLIGHT_PALETTE.brassStrong.hex, 0.42);
+        ctx.lineWidth = 0.75;
+        ctx.stroke();
 
-      // Outer iron-gall engraved collar (1.25 CSS px, #3D2E1B)
-      ctx.beginPath();
-      ctx.arc(sx, sy, rStar, 0, Math.PI * 2);
-      ctx.strokeStyle = hexToRgba(sp.collar.hex, 0.88);
-      ctx.lineWidth = 1.25;
-      ctx.stroke();
+        // Outer iron-gall engraved collar (1.25 CSS px, #3D2E1B)
+        ctx.beginPath();
+        ctx.arc(sx, sy, rStar, 0, Math.PI * 2);
+        ctx.strokeStyle = hexToRgba(sp.collar.hex, 0.88);
+        ctx.lineWidth = 1.25;
+        ctx.stroke();
+      } else {
+        const sc = getStellarColors("daylight", variant, starMassScale);
+        const sg = sc.singularity;
+        const stdVis = 1.0 - spec.collapseT;
+
+        if (stdVis > 0.01) {
+          const dg = ctx.createRadialGradient(sx - rStar * 0.28, sy - rStar * 0.28, rStar * 0.08, sx, sy, rStar);
+          dg.addColorStop(0.0, sc.specColor);
+          dg.addColorStop(0.55, sc.body);
+          dg.addColorStop(1.0, sc.limb);
+          ctx.beginPath();
+          ctx.arc(sx, sy, rStar, 0, Math.PI * 2);
+          ctx.fillStyle = dg;
+          ctx.fill();
+
+          ctx.beginPath();
+          ctx.arc(sx, sy, rStar * 0.80, 0, Math.PI * 2);
+          ctx.strokeStyle = hexToRgba(sc.raySpine, 0.42 * stdVis);
+          ctx.lineWidth = 0.75;
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.arc(sx, sy, rStar, 0, Math.PI * 2);
+          ctx.strokeStyle = hexToRgba(sc.collar, 0.88 * stdVis);
+          ctx.lineWidth = 1.25;
+          ctx.stroke();
+        }
+
+        if (spec.collapseT > 0.001) {
+          // Daylight Singularity: Total Solar Eclipse copperplate intaglio (#161311 disc + ivory-gold rim + #6E4D16 collar)
+          const cT = spec.collapseT;
+          const eg = ctx.createRadialGradient(sx - rStar * 0.22, sy - rStar * 0.22, rStar * 0.06, sx, sy, rStar * 0.94);
+          eg.addColorStop(0.0, hexToRgba(sg.spec.hex, cT));
+          eg.addColorStop(0.55, hexToRgba(sg.body.hex, cT));
+          eg.addColorStop(1.0, hexToRgba(sg.limb.hex, cT));
+          ctx.beginPath();
+          ctx.arc(sx, sy, rStar * 0.94, 0, Math.PI * 2);
+          ctx.fillStyle = eg;
+          ctx.fill();
+
+          // Luminous ivory-gold eclipse diamond-ring rim framed by #6E4D16 engraved bronze collar
+          ctx.beginPath();
+          ctx.arc(sx, sy, rStar * 0.955, 0, Math.PI * 2);
+          ctx.strokeStyle = hexToRgba(sg.photonCore.hex, 0.94 * cT);
+          ctx.lineWidth = 1.8;
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.arc(sx, sy, rStar, 0, Math.PI * 2);
+          ctx.strokeStyle = hexToRgba(sg.collar.hex, 0.95 * cT);
+          ctx.lineWidth = 1.25;
+          ctx.stroke();
+        }
+      }
     }
     ctx.restore();
   }
@@ -1694,16 +2035,18 @@ function drawReticlesAndSparks2D(ctx, params) {
     reticleAlpha,
     reticleRotRad,
     pulses,
-    armBRad = 0
+    armBRad = 0,
+    starCount = 0,
+    starMassScale = 1.0
   } = params;
 
   const isDaylight = themeMix >= 0.5;
 
-  // Hover & Selection Reticles
+  // Hover & Selection Reticles (worlds + stars per UX_SPEC_V1_2 §3.4)
   if (hoveredBodyId || (reticleBodyId && reticleAlpha > 0.01)) {
     for (let i = 0; i < bodies.length; i += 1) {
       const b = bodies[i];
-      if (!b || b.isStar) continue;
+      if (!b) continue;
       const isSel = reticleBodyId && b.id === reticleBodyId && reticleAlpha > 0.01;
       const isHov = hoveredBodyId && b.id === hoveredBodyId && !isSel;
       if (!isSel && !isHov) continue;
@@ -1712,13 +2055,23 @@ function drawReticlesAndSparks2D(ctx, params) {
       const wy = renderPos && renderPos.length >= (i + 1) * 2 ? renderPos[i * 2 + 1] : b.y;
       const bx = cx + wx * scale;
       const by = cy - wy * scale;
-      const arch = b.archetype >= 0 && b.archetype <= 4 ? b.archetype : 0;
-      const hasRings = Boolean(b.hasRings) && arch !== 4;
-      const rBody = getBodyRadiusCss(b.mass, arch, isMobile, b.triadIndex ?? -1, skyRadius);
+      const isStar = Boolean(b.isStar);
+      let rHov;
+      let rSel;
+      if (isStar) {
+        const rStar = getStarRadiusCss(skyRadius, Math.max(starCount, 1), b.starVariant === 1 ? 1 : 0, starMassScale);
+        rHov = rStar + 8.0;
+        rSel = rStar + 10.0;
+      } else {
+        const arch = b.archetype >= 0 && b.archetype <= 4 ? b.archetype : 0;
+        const hasRings = Boolean(b.hasRings) && arch !== 4;
+        const rBody = getBodyRadiusCss(b.mass, arch, isMobile, b.triadIndex ?? -1, skyRadius);
+        rHov = hasRings ? rBody * 2.52 : rBody + 7.0;
+        rSel = hasRings ? rBody * 2.52 : rBody + 8.5;
+      }
 
       ctx.save();
       if (isHov) {
-        const rHov = hasRings ? rBody * 2.52 : rBody + 7.0;
         if (typeof ctx.setLineDash === "function") {
           ctx.setLineDash([4, 4]);
         }
@@ -1732,7 +2085,6 @@ function drawReticlesAndSparks2D(ctx, params) {
         ctx.stroke();
       }
       if (isSel) {
-        const rSel = hasRings ? rBody * 2.52 : rBody + 8.5;
         const strokeCol = hexToRgba(
           isDaylight ? DAYLIGHT_PALETTE.brassStrong.hex : MIDNIGHT_PALETTE.brassStrong.hex,
           (isDaylight ? 0.88 : 0.90) * reticleAlpha
@@ -1801,6 +2153,147 @@ function drawReticlesAndSparks2D(ctx, params) {
 }
 
 /**
+ * Draw Pass 10b: Shooting Star 4-pt Starflare Heads, Ring-Pluck Glint Flares & Launch Cues (UX_SPEC_V1_2 §4.1).
+ * Zero draw calls when none are active (preserves TC-11.1.8 trace parity!).
+ */
+function drawShootingStarHeadsAndGlints2D(ctx, params) {
+  const { shootingStars, shootingStarGlints, launchCues, cx, cy, scale, themeMix, reducedMotion } = params;
+  const maxGlintAge = reducedMotion ? 0.36 : 0.55;
+  const maxCueAge = reducedMotion ? 0.15 : 0.26;
+
+  let anyActive = Boolean(shootingStars && shootingStars.length > 0);
+  if (!anyActive && shootingStarGlints) {
+    for (let i = 0; i < shootingStarGlints.length; i += 1) {
+      const g = shootingStarGlints[i];
+      if (g && g.ageSec >= 0 && g.ageSec <= maxGlintAge) {
+        anyActive = true;
+        break;
+      }
+    }
+  }
+  if (!anyActive && launchCues) {
+    for (let i = 0; i < launchCues.length; i += 1) {
+      const lc = launchCues[i];
+      if (lc && lc.ageSec >= 0 && lc.ageSec <= maxCueAge) {
+        anyActive = true;
+        break;
+      }
+    }
+  }
+  if (!anyActive) return;
+
+  const isDaylight = themeMix >= 0.5;
+  const ssPal = isDaylight ? SHOOTING_STAR_PALETTES.daylight : SHOOTING_STAR_PALETTES.midnight;
+
+  ctx.save();
+  ctx.globalCompositeOperation = isDaylight ? "source-over" : "lighter";
+
+  // 1. Shooting Star 4-point concave astroid starflare heads
+  if (shootingStars) {
+    for (let c = 0; c < shootingStars.length; c += 1) {
+      const s = shootingStars[c];
+      if (!s || !(s.fadeAlpha > 0.002) || !Number.isFinite(s.x) || !Number.isFinite(s.y)) continue;
+      const hx = cx + s.x * scale;
+      const hy = cy - s.y * scale;
+      const fade = Math.max(0, Math.min(1, s.fadeAlpha));
+      const rotRad = Math.atan2(-(s.vy || 0), s.vx || 1);
+
+      // Soft halo
+      const haloR = isDaylight ? 11.0 : 14.0;
+      const hg = ctx.createRadialGradient(hx, hy, 0, hx, hy, haloR);
+      hg.addColorStop(0, hexToRgba(ssPal.headHalo.hex, (isDaylight ? 0.26 : 0.34) * fade));
+      hg.addColorStop(1, hexToRgba(ssPal.headHalo.hex, 0));
+      ctx.fillStyle = hg;
+      ctx.beginPath();
+      ctx.arc(hx, hy, haloR, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 4-point concave astroid starflare rotated along velocity tangent
+      drawAstroidStar(ctx, hx, hy, 7.5, ssPal.headFlare.hex, (isDaylight ? 0.92 : 0.98) * fade, rotRad);
+
+      // Incandescent core pinpoint
+      ctx.beginPath();
+      ctx.arc(hx, hy, isDaylight ? 1.5 : 1.8, 0, Math.PI * 2);
+      ctx.fillStyle = hexToRgba(ssPal.headCore.hex, 0.98 * fade);
+      ctx.fill();
+    }
+  }
+
+  // 2. Ring-pluck glint flares (0.55 s normal / 0.36 s reduced motion)
+  if (shootingStarGlints) {
+    for (let i = 0; i < shootingStarGlints.length; i += 1) {
+      const g = shootingStarGlints[i];
+      if (!g || g.ageSec < 0 || g.ageSec > maxGlintAge) continue;
+      const gx = cx + g.worldX * scale;
+      const gy = cy - g.worldY * scale;
+
+      if (reducedMotion) {
+        const env = Math.min(1, g.ageSec / 0.04) * Math.max(0, 1 - g.ageSec / 0.36);
+        if (env <= 0.005) continue;
+        const rg = ctx.createRadialGradient(gx, gy, 0, gx, gy, 12);
+        rg.addColorStop(0, hexToRgba(ssPal.pluckRing.hex, env * (isDaylight ? 0.55 : 0.65)));
+        rg.addColorStop(1, hexToRgba(ssPal.pluckRing.hex, 0));
+        ctx.fillStyle = rg;
+        ctx.beginPath();
+        ctx.arc(gx, gy, 12, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        const tailCut = g.ageSec < 0.44 ? 1 : Math.max(0, 1 - (g.ageSec - 0.44) / 0.11);
+        const env = Math.min(1, g.ageSec / 0.035) * Math.exp(-g.ageSec * 6.5) * tailCut;
+        if (env <= 0.005) continue;
+
+        // Delicate expanding pluck ring
+        const rRing = 4.0 + (isDaylight ? 24.0 : 26.0) * (1 - Math.exp(-g.ageSec * 6.0));
+        const strokeCss = 1.1 + (0.45 - 1.1) * Math.min(1, g.ageSec / 0.55);
+        ctx.beginPath();
+        ctx.arc(gx, gy, rRing, 0, Math.PI * 2);
+        ctx.strokeStyle = hexToRgba(ssPal.pluckRing.hex, env * (isDaylight ? 0.52 : 0.65));
+        ctx.lineWidth = strokeCss;
+        ctx.stroke();
+
+        // 45°-rotated 4-pt diamond twinkle
+        drawAstroidStar(
+          ctx,
+          gx,
+          gy,
+          isDaylight ? 9.0 : 9.5,
+          ssPal.pluckStar.hex,
+          env * (isDaylight ? 0.85 : 0.90),
+          Math.PI * 0.25
+        );
+        if (isDaylight) {
+          ctx.beginPath();
+          ctx.arc(gx, gy, 1.5, 0, Math.PI * 2);
+          ctx.fillStyle = hexToRgba(ssPal.pluckCore.hex, env * 0.85);
+          ctx.fill();
+        }
+      }
+    }
+  }
+
+  // 3. Double-tap launch cue (260 ms normal / 150 ms reduced motion)
+  if (launchCues) {
+    for (let i = 0; i < launchCues.length; i += 1) {
+      const lc = launchCues[i];
+      if (!lc || lc.ageSec < 0 || lc.ageSec > maxCueAge) continue;
+      const u = lc.ageSec / maxCueAge;
+      const alpha = (1 - u) * (isDaylight ? 0.44 : 0.52);
+      if (alpha <= 0.005) continue;
+      const lx = cx + lc.worldX * scale;
+      const ly = cy - lc.worldY * scale;
+      const rCue = reducedMotion ? 10.0 : 4.0 + 14.0 * u;
+      ctx.beginPath();
+      ctx.arc(lx, ly, rCue, 0, Math.PI * 2);
+      ctx.strokeStyle = hexToRgba(ssPal.launchRing.hex, alpha);
+      ctx.lineWidth = 1.0;
+      ctx.stroke();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
  * Pure stateless Canvas 2D full-scene painter — used directly by both the live Canvas 2D
  * fallback AND the dedicated 1600×1000 Postcard Plate sky aperture renderer!
  *
@@ -1841,11 +2334,16 @@ export function renderSkySceneTo2D(ctx, params) {
     secondArm = undefined,
     armHandleStateCode = 0,
     armSnappedDetent = null,
+    shootingStarGlints = null,
+    launchCues = null,
     skipBackdrop = false,
     grainPattern = null,
     starfield = null,
     includeHeroStars = true
   } = params;
+
+  const starMassScale = snapshot && Number.isFinite(snapshot.starMassScale) ? snapshot.starMassScale : 1.0;
+  const shootingStars = snapshot && Array.isArray(snapshot.shootingStars) ? snapshot.shootingStars : null;
 
   const resolvedSecondArm =
     secondArm !== undefined
@@ -1875,7 +2373,7 @@ export function renderSkySceneTo2D(ctx, params) {
     stars.push({ wx, wy, variant: b.starVariant === 1 ? 1 : 0 });
   }
   for (let k = 0; k < stars.length; k += 1) {
-    const r = getStarRadiusCss(skyRadius, stars.length, stars[k].variant);
+    const r = getStarRadiusCss(skyRadius, stars.length, stars[k].variant, starMassScale);
     if (r > maxStarRadiusCss) maxStarRadiusCss = r;
   }
   const starClearCss = stars.length > 0 ? Math.max(maxStarRadiusCss * 2.2, 0.36 * scale) : 0.36 * scale;
@@ -1930,6 +2428,16 @@ export function renderSkySceneTo2D(ctx, params) {
     isMobile
   });
 
+  // Pass 3b: Musical Shooting Star stardust ribbons
+  drawShootingStarTrails2D(ctx, {
+    shootingStars,
+    cx,
+    cy,
+    scale,
+    themeMix,
+    reducedMotion
+  });
+
   // Pass 4: Sling dashed preview arc, throw cord & markers
   drawSlingPreview2D(ctx, {
     cx,
@@ -1944,7 +2452,7 @@ export function renderSkySceneTo2D(ctx, params) {
     slingCancelArmed
   });
 
-  // Pass 5: Central Star(s) Corona / Daylight Amber Wash + 16 Engraved Sunbeams
+  // Pass 5: Central Star(s) Corona / Daylight Amber Wash + Engraved Sunbeams / Eclipse Arcs
   drawStarsCorona2D(ctx, {
     stars,
     cx,
@@ -1952,7 +2460,10 @@ export function renderSkySceneTo2D(ctx, params) {
     scale,
     skyRadius,
     themeMix,
-    sunRotRad
+    sunRotRad,
+    starMassScale,
+    timeSec,
+    reducedMotion
   });
 
   // Pass 6: Grazing Comet Ion & Dust Tails
@@ -1977,7 +2488,8 @@ export function renderSkySceneTo2D(ctx, params) {
     skyRadius,
     themeMix,
     plasmaTimeSec,
-    reducedMotion
+    reducedMotion,
+    starMassScale
   });
 
   // Pass 8: Celestial bodies + split-ellipse tilted rings
@@ -2011,7 +2523,21 @@ export function renderSkySceneTo2D(ctx, params) {
     reticleAlpha,
     reticleRotRad,
     pulses,
-    armBRad
+    armBRad,
+    starCount: stars.length,
+    starMassScale
+  });
+
+  // Pass 10b: Shooting Star 4-pt starflare heads, ring-pluck glints & launch cues
+  drawShootingStarHeadsAndGlints2D(ctx, {
+    shootingStars,
+    shootingStarGlints,
+    launchCues,
+    cx,
+    cy,
+    scale,
+    themeMix,
+    reducedMotion
   });
 }
 
@@ -2160,6 +2686,8 @@ export function createCanvas2DRenderer(canvas, options = {}) {
       slingCancelArmed: renderCtx.slingCancelArmed,
       armHandleStateCode: renderCtx.armHandleStateCode,
       armSnappedDetent: renderCtx.armSnappedDetent,
+      shootingStarGlints: renderCtx.shootingStarGlints,
+      launchCues: renderCtx.launchCues,
       skipBackdrop: hasCache && typeof ctx.drawImage === "function",
       grainPattern,
       starfield: cachedStarfield,

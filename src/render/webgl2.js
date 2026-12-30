@@ -10,6 +10,7 @@
 import {
   DAYLIGHT_PALETTE,
   MIDNIGHT_PALETTE,
+  SHOOTING_STAR_PALETTES,
   getBodyRadiusCss,
   getMiniSkyScale,
   getStarRadiusCss,
@@ -105,6 +106,8 @@ export function createWebGL2Renderer(gl) {
   const pulseMeridianBuf = new Float32Array(8);
   const starsBuf = new Float32Array(2 * 4);
   const triadBuf = new Float32Array(3 * 2);
+  const cometPtsX = new Float64Array(33);
+  const cometPtsY = new Float64Array(33);
 
   function deleteGpuResources() {
     if (!gl) return;
@@ -181,7 +184,7 @@ export function createWebGL2Renderer(gl) {
         u: getUniformMap(gl, coronaProg, [
           "u_resolution", "u_centerPx", "u_scalePx", "u_dpr", "u_worldPos", "u_halfSizeCss",
           "u_quadRadiusFactor", "u_starRadiusCss", "u_time", "u_sunRot",
-          "u_themeMix", "u_reducedMotion", "u_variant"
+          "u_themeMix", "u_reducedMotion", "u_variant", "u_starMassScale"
         ])
       },
       photo: {
@@ -189,7 +192,7 @@ export function createWebGL2Renderer(gl) {
         u: getUniformMap(gl, photoProg, [
           "u_resolution", "u_centerPx", "u_scalePx", "u_dpr", "u_worldPos", "u_halfSizeCss",
           "u_quadRadiusFactor", "u_starRadiusCss", "u_plasmaTime",
-          "u_themeMix", "u_reducedMotion", "u_variant", "u_seed"
+          "u_themeMix", "u_reducedMotion", "u_variant", "u_seed", "u_starMassScale"
         ])
       },
       body: {
@@ -215,7 +218,8 @@ export function createWebGL2Renderer(gl) {
         u: getUniformMap(gl, trailProg, [
           "u_resolution", "u_centerPx", "u_scalePx", "u_dpr",
           "u_headWidthCss", "u_chimeAge", "u_dimFactor", "u_reducedMotion",
-          "u_themeMix", "u_colorMn", "u_colorDl"
+          "u_themeMix", "u_colorMn", "u_colorDl",
+          "u_isShootingStar", "u_sparkleTime"
         ])
       },
       sling: {
@@ -382,13 +386,17 @@ export function createWebGL2Renderer(gl) {
       slingPointerWorld,
       slingCancelArmed,
       armHandleStateCode,
-      armSnappedDetent
+      armSnappedDetent,
+      shootingStarGlints,
+      launchCues
     } = ctx;
 
     const proj = camera.getProjection();
     const glu = camera.getGlUniforms();
     const bodies = snapshot && Array.isArray(snapshot.bodies) ? snapshot.bodies : [];
     const renderPos = snapshot ? snapshot.renderPositions : null;
+    const starMassScale = snapshot && Number.isFinite(snapshot.starMassScale) ? snapshot.starMassScale : 1.0;
+    const shootingStars = snapshot && Array.isArray(snapshot.shootingStars) ? snapshot.shootingStars : null;
     const redF = reducedMotion ? 1.0 : 0.0;
     const isDaylight = themeMix >= 0.5;
     const scaleCss = proj.scale;
@@ -418,7 +426,7 @@ export function createWebGL2Renderer(gl) {
       }
     }
     for (let k = 0; k < starCount; k += 1) {
-      const rStar = getStarRadiusCss(proj.skyRadius, starCount, starsBuf[k * 4 + 3] > 0.5 ? 1 : 0);
+      const rStar = getStarRadiusCss(proj.skyRadius, starCount, starsBuf[k * 4 + 3] > 0.5 ? 1 : 0, starMassScale);
       starsBuf[k * 4 + 2] = rStar;
       if (rStar > maxStarRadiusCss) maxStarRadiusCss = rStar;
     }
@@ -501,6 +509,8 @@ export function createWebGL2Renderer(gl) {
       gl.uniform1f(uTr.u_dpr, glu.dpr);
       gl.uniform1f(uTr.u_reducedMotion, redF);
       gl.uniform1f(uTr.u_themeMix, themeMix);
+      gl.uniform1f(uTr.u_isShootingStar, 0.0);
+      gl.uniform1f(uTr.u_sparkleTime, 0.0);
       gl.bindVertexArray(trailVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, trailVbo);
 
@@ -589,6 +599,107 @@ export function createWebGL2Renderer(gl) {
         gl.uniform3f(uTr.u_colorDl, dlTok.vec3[0], dlTok.vec3[1], dlTok.vec3[2]);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, nPts * 2);
       }
+    }
+
+    // -------------------------------------------------------------------------
+    // PASS 3b: Musical Shooting Star Gravity-Curved Stardust Ribbons (UX_SPEC_V1_2 §4.1)
+    // -------------------------------------------------------------------------
+    if (shootingStars && shootingStars.length > 0) {
+      if (isDaylight) {
+        setAlphaBlend();
+      } else {
+        setPremulScreenBlend();
+      }
+      gl.useProgram(programs.trail.program);
+      const uTr = programs.trail.u;
+      gl.uniform2f(uTr.u_resolution, glu.physW, glu.physH);
+      gl.uniform2f(uTr.u_centerPx, glu.centerPxX, glu.centerPxY);
+      gl.uniform1f(uTr.u_scalePx, glu.scalePx);
+      gl.uniform1f(uTr.u_dpr, glu.dpr);
+      gl.uniform1f(uTr.u_reducedMotion, redF);
+      gl.uniform1f(uTr.u_themeMix, themeMix);
+      gl.uniform1f(uTr.u_chimeAge, 999.0);
+      gl.uniform1f(uTr.u_isShootingStar, 1.0);
+      gl.uniform1f(uTr.u_sparkleTime, reducedMotion ? 0.0 : timeSec);
+      gl.uniform1f(uTr.u_headWidthCss, isDaylight ? 2.6 : 3.2);
+      gl.uniform3f(
+        uTr.u_colorMn,
+        SHOOTING_STAR_PALETTES.midnight.tailHead.vec3[0],
+        SHOOTING_STAR_PALETTES.midnight.tailHead.vec3[1],
+        SHOOTING_STAR_PALETTES.midnight.tailHead.vec3[2]
+      );
+      gl.uniform3f(
+        uTr.u_colorDl,
+        SHOOTING_STAR_PALETTES.daylight.tailHead.vec3[0],
+        SHOOTING_STAR_PALETTES.daylight.tailHead.vec3[1],
+        SHOOTING_STAR_PALETTES.daylight.tailHead.vec3[2]
+      );
+      gl.bindVertexArray(trailVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, trailVbo);
+
+      const maxPts = reducedMotion ? 16 : 32;
+      for (let c = 0; c < shootingStars.length; c += 1) {
+        const s = shootingStars[c];
+        if (!s || !(s.fadeAlpha > 0.002)) continue;
+        const rawTrail = Array.isArray(s.trail) ? s.trail : [];
+        let nPts = 0;
+        if (Number.isFinite(s.x) && Number.isFinite(s.y)) {
+          cometPtsX[nPts] = s.x;
+          cometPtsY[nPts] = s.y;
+          nPts += 1;
+        }
+        // Engine stores trail oldest -> newest; walk backwards so k=0 is head & k=nPts-1 is tail!
+        for (let k = rawTrail.length - 1; k >= 0 && nPts < maxPts; k -= 1) {
+          const pt = rawTrail[k];
+          if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
+          if (nPts > 0 && Math.hypot(pt.x - cometPtsX[nPts - 1], pt.y - cometPtsY[nPts - 1]) < 1e-6) continue;
+          cometPtsX[nPts] = pt.x;
+          cometPtsY[nPts] = pt.y;
+          nPts += 1;
+        }
+        if (nPts < 2) continue;
+
+        let outOffset = 0;
+        for (let k = 0; k < nPts; k += 1) {
+          const px = cometPtsX[k];
+          const py = cometPtsY[k];
+          let tx = 0;
+          let ty = 1;
+          if (k === 0) {
+            tx = px - cometPtsX[1];
+            ty = py - cometPtsY[1];
+          } else if (k === nPts - 1) {
+            tx = cometPtsX[k - 1] - px;
+            ty = cometPtsY[k - 1] - py;
+          } else {
+            tx = cometPtsX[k - 1] - cometPtsX[k + 1];
+            ty = cometPtsY[k - 1] - cometPtsY[k + 1];
+          }
+          const tLen = Math.hypot(tx, ty);
+          const nx = tLen > 1e-8 ? -ty / tLen : 0;
+          const ny = tLen > 1e-8 ? tx / tLen : 1;
+          const sNorm = k / Math.max(nPts - 1, 1);
+
+          trailCpuBuf[outOffset++] = px;
+          trailCpuBuf[outOffset++] = py;
+          trailCpuBuf[outOffset++] = nx;
+          trailCpuBuf[outOffset++] = ny;
+          trailCpuBuf[outOffset++] = sNorm;
+          trailCpuBuf[outOffset++] = -1.0;
+
+          trailCpuBuf[outOffset++] = px;
+          trailCpuBuf[outOffset++] = py;
+          trailCpuBuf[outOffset++] = nx;
+          trailCpuBuf[outOffset++] = ny;
+          trailCpuBuf[outOffset++] = sNorm;
+          trailCpuBuf[outOffset++] = 1.0;
+        }
+
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, trailCpuBuf.subarray(0, outOffset));
+        gl.uniform1f(uTr.u_dimFactor, Math.max(0, Math.min(1, s.fadeAlpha)));
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, nPts * 2);
+      }
+      gl.uniform1f(uTr.u_isShootingStar, 0.0);
     }
 
     // -------------------------------------------------------------------------
@@ -768,6 +879,7 @@ export function createWebGL2Renderer(gl) {
       gl.uniform1f(uCor.u_sunRot, sunRotRad);
       gl.uniform1f(uCor.u_themeMix, themeMix);
       gl.uniform1f(uCor.u_reducedMotion, redF);
+      gl.uniform1f(uCor.u_starMassScale, starMassScale);
       gl.bindVertexArray(quadVao);
 
       for (let k = 0; k < starCount; k += 1) {
@@ -888,6 +1000,7 @@ export function createWebGL2Renderer(gl) {
       gl.uniform1f(uPh.u_plasmaTime, plasmaTimeSec);
       gl.uniform1f(uPh.u_themeMix, themeMix);
       gl.uniform1f(uPh.u_reducedMotion, redF);
+      gl.uniform1f(uPh.u_starMassScale, starMassScale);
       gl.bindVertexArray(quadVao);
 
       for (let k = 0; k < starCount; k += 1) {
@@ -962,25 +1075,34 @@ export function createWebGL2Renderer(gl) {
 
       for (let i = 0; i < bodies.length; i += 1) {
         const b = bodies[i];
-        if (!b || b.isStar) continue;
+        if (!b) continue;
         const isSel = reticleBodyId && b.id === reticleBodyId && reticleAlpha > 0.01;
         const isHov = hoveredBodyId && b.id === hoveredBodyId && !isSel;
         if (!isSel && !isHov) continue;
 
         const wx = renderPos && renderPos.length >= (i + 1) * 2 ? renderPos[i * 2] : b.x;
         const wy = renderPos && renderPos.length >= (i + 1) * 2 ? renderPos[i * 2 + 1] : b.y;
-        const arch = b.archetype >= 0 && b.archetype <= 4 ? b.archetype : 0;
-        const hasRings = Boolean(b.hasRings) && arch !== 4;
-        const rBody = getBodyRadiusCss(b.mass, arch, proj.isMobilePortrait, b.triadIndex ?? -1, proj.skyRadius);
+        const isStar = Boolean(b.isStar);
+        let rHov;
+        let rSel;
+        if (isStar) {
+          const rStar = getStarRadiusCss(proj.skyRadius, starCount, b.starVariant === 1 ? 1 : 0, starMassScale);
+          rHov = rStar + 8.0;
+          rSel = rStar + 10.0;
+        } else {
+          const arch = b.archetype >= 0 && b.archetype <= 4 ? b.archetype : 0;
+          const hasRings = Boolean(b.hasRings) && arch !== 4;
+          const rBody = getBodyRadiusCss(b.mass, arch, proj.isMobilePortrait, b.triadIndex ?? -1, proj.skyRadius);
+          rHov = hasRings ? rBody * 2.52 : rBody + 7.0;
+          // G13 clean ring clearance: R_reticle = 2.52 * R_body for ringed worlds!
+          rSel = hasRings ? rBody * 2.52 : rBody + 8.5;
+        }
 
         if (isHov) {
-          const rHov = hasRings ? rBody * 2.52 : rBody + 7.0;
           const col = isDaylight ? DAYLIGHT_PALETTE.brassStrong.vec3 : MIDNIGHT_PALETTE.brassPrimary.vec3;
           drawOverlayQuad(uOv, glu, wx, wy, rHov + 6.0, 0, rHov, 1.0, 0.0, col, bgVec3, isDaylight ? 0.52 : 0.58, themeMix);
         }
         if (isSel) {
-          // G13 clean ring clearance: R_reticle = 2.52 * R_body for ringed worlds!
-          const rSel = hasRings ? rBody * 2.52 : rBody + 8.5;
           const col = isDaylight ? DAYLIGHT_PALETTE.brassStrong.vec3 : MIDNIGHT_PALETTE.brassStrong.vec3;
           drawOverlayQuad(uOv, glu, wx, wy, rSel + 10.0, 1, rSel, reticleDrawProgress, reticleRotRad, col, bgVec3, (isDaylight ? 0.88 : 0.90) * reticleAlpha, themeMix);
         }
@@ -1053,6 +1175,162 @@ export function createWebGL2Renderer(gl) {
               themeMix
             );
           }
+        }
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // PASS 10b: Shooting Star 4-pt Starflare Heads, Ring-Pluck Glints & Launch Cues (UX_SPEC_V1_2 §4.1)
+    // -------------------------------------------------------------------------
+    const maxGlintAge = reducedMotion ? 0.36 : 0.55;
+    const maxCueAge = reducedMotion ? 0.15 : 0.26;
+    let hasShootingOverlay = Boolean(shootingStars && shootingStars.length > 0);
+    if (!hasShootingOverlay && shootingStarGlints) {
+      for (let i = 0; i < shootingStarGlints.length; i += 1) {
+        const g = shootingStarGlints[i];
+        if (g && g.ageSec >= 0 && g.ageSec <= maxGlintAge) {
+          hasShootingOverlay = true;
+          break;
+        }
+      }
+    }
+    if (!hasShootingOverlay && launchCues) {
+      for (let i = 0; i < launchCues.length; i += 1) {
+        const lc = launchCues[i];
+        if (lc && lc.ageSec >= 0 && lc.ageSec <= maxCueAge) {
+          hasShootingOverlay = true;
+          break;
+        }
+      }
+    }
+
+    if (hasShootingOverlay) {
+      if (isDaylight) setAlphaBlend();
+      else setAdditiveBlend();
+      gl.useProgram(programs.overlay.program);
+      const uOv = programs.overlay.u;
+      gl.uniform2f(uOv.u_resolution, glu.physW, glu.physH);
+      gl.uniform2f(uOv.u_centerPx, glu.centerPxX, glu.centerPxY);
+      gl.uniform1f(uOv.u_scalePx, glu.scalePx);
+      gl.uniform1f(uOv.u_dpr, glu.dpr);
+      gl.bindVertexArray(quadVao);
+
+      const ssPal = isDaylight ? SHOOTING_STAR_PALETTES.daylight : SHOOTING_STAR_PALETTES.midnight;
+      const bgVec3 = (isDaylight ? DAYLIGHT_PALETTE : MIDNIGHT_PALETTE).skyCenter.vec3;
+
+      // 1. Shooting Star 4-point concave astroid starflare heads (Mode 7)
+      if (shootingStars) {
+        for (let c = 0; c < shootingStars.length; c += 1) {
+          const s = shootingStars[c];
+          if (!s || !(s.fadeAlpha > 0.002) || !Number.isFinite(s.x) || !Number.isFinite(s.y)) continue;
+          const headingRad = Math.atan2(s.vy || 0, s.vx || 1);
+          drawOverlayQuad(
+            uOv,
+            glu,
+            s.x,
+            s.y,
+            18.0,
+            7,
+            0,
+            1.0,
+            headingRad,
+            ssPal.headFlare.vec3,
+            bgVec3,
+            Math.max(0, Math.min(1, s.fadeAlpha)),
+            themeMix
+          );
+        }
+      }
+
+      // 2. Ring-pluck glint flares (12-slot pool, 0.55 s normal / 0.36 s reduced motion)
+      if (shootingStarGlints) {
+        for (let i = 0; i < shootingStarGlints.length; i += 1) {
+          const g = shootingStarGlints[i];
+          if (!g || g.ageSec < 0 || g.ageSec > maxGlintAge) continue;
+          if (reducedMotion) {
+            const env = Math.min(1, g.ageSec / 0.04) * Math.max(0, 1 - g.ageSec / 0.36);
+            if (env <= 0.005) continue;
+            drawOverlayQuad(
+              uOv,
+              glu,
+              g.worldX,
+              g.worldY,
+              14.0,
+              8,
+              0.0,
+              1.0,
+              0.0,
+              ssPal.pluckRing.vec3,
+              bgVec3,
+              env * (isDaylight ? 0.55 : 0.65),
+              themeMix
+            );
+          } else {
+            const tailCut = g.ageSec < 0.44 ? 1 : Math.max(0, 1 - (g.ageSec - 0.44) / 0.11);
+            const env = Math.min(1, g.ageSec / 0.035) * Math.exp(-g.ageSec * 6.5) * tailCut;
+            if (env <= 0.005) continue;
+            // Delicate expanding pluck ring (Mode 8)
+            const rRing = 4.0 + (isDaylight ? 24.0 : 26.0) * (1 - Math.exp(-g.ageSec * 6.0));
+            const strokeCss = 1.1 + (0.45 - 1.1) * Math.min(1, g.ageSec / 0.55);
+            drawOverlayQuad(
+              uOv,
+              glu,
+              g.worldX,
+              g.worldY,
+              rRing + 4.0,
+              8,
+              rRing,
+              strokeCss,
+              0.0,
+              ssPal.pluckRing.vec3,
+              bgVec3,
+              env * (isDaylight ? 0.52 : 0.65),
+              themeMix
+            );
+            // 45°-rotated 4-pt diamond twinkle (Mode 6)
+            drawOverlayQuad(
+              uOv,
+              glu,
+              g.worldX,
+              g.worldY,
+              14.0,
+              6,
+              0,
+              1.0,
+              Math.PI * 0.25,
+              ssPal.pluckStar.vec3,
+              bgVec3,
+              env * (isDaylight ? 0.85 : 0.90),
+              themeMix
+            );
+          }
+        }
+      }
+
+      // 3. Double-tap empty sky launch cue (260 ms normal / 150 ms reduced motion)
+      if (launchCues) {
+        for (let i = 0; i < launchCues.length; i += 1) {
+          const lc = launchCues[i];
+          if (!lc || lc.ageSec < 0 || lc.ageSec > maxCueAge) continue;
+          const u = lc.ageSec / maxCueAge;
+          const alpha = (1 - u) * (isDaylight ? 0.44 : 0.52);
+          if (alpha <= 0.005) continue;
+          const rCue = reducedMotion ? 10.0 : 4.0 + 14.0 * u;
+          drawOverlayQuad(
+            uOv,
+            glu,
+            lc.worldX,
+            lc.worldY,
+            rCue + 4.0,
+            8,
+            rCue,
+            1.0,
+            0.0,
+            ssPal.launchRing.vec3,
+            bgVec3,
+            alpha,
+            themeMix
+          );
         }
       }
     }

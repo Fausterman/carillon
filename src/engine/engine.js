@@ -47,6 +47,23 @@ import {
   WAV_SAMPLE_RATE,
   WAV_FADE_IN_SEC,
   WAV_TAIL_FADE_SEC,
+  BINARY_STAR_MASS,
+  STAR_MASS_MIN,
+  STAR_MASS_DEFAULT,
+  STAR_MASS_MAX,
+  STAR_MASS_STEP,
+  MAX_SHOOTING_STARS,
+  SHOOTING_STAR_MAX_LIFE_SEC,
+  SHOOTING_STAR_FADE_SEC,
+  SHOOTING_STAR_EXIT_FACTOR,
+  SHOOTING_STAR_AMBIENT_GRACE_SEC,
+  SHOOTING_STAR_AMBIENT_MIN_SEC,
+  SHOOTING_STAR_AMBIENT_MAX_SEC,
+  AMBIENT_COMET_GRACE_SEC,
+  AMBIENT_COMET_MIN_SEC,
+  AMBIENT_COMET_MAX_SEC,
+  EMPTY_SKY_PLUCK_RADII,
+  getStellarClass,
 } from "./constants.js";
 import {
   computeEnergyRaw,
@@ -95,6 +112,367 @@ function nextSeededRandom(state) {
   t = Math.imul(t ^ (t >>> 15), t | 1);
   t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
   return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+
+// Dedicated PRNG for shooting stars so quickAddBody's rngState is never disturbed (Trap T-5).
+function nextCometRandom(state) {
+  let t = (state.cometRngState += 0x9e3779b9);
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+
+const SHOOTING_STAR_TRAIL_MAX = 48;
+const SHOOTING_STAR_TRAIL_SAMPLE_SEC = 0.04;
+
+function createShootingStarSlot() {
+  return {
+    active: false,
+    id: 0,
+    x: 0,
+    y: 0,
+    vx: 0,
+    vy: 0,
+    ageSec: 0,
+    maxLifeSec: SHOOTING_STAR_MAX_LIFE_SEC,
+    exiting: false,
+    exitElapsedSec: 0,
+    fadeAlpha: 0,
+    trailCount: 0,
+    trailX: new Float64Array(SHOOTING_STAR_TRAIL_MAX),
+    trailY: new Float64Array(SHOOTING_STAR_TRAIL_MAX),
+    trailSampleAccum: 0,
+    crossedIds: new Set(),
+  };
+}
+
+function resetAmbientTimer(state) {
+  state.ambientTimerSec = 0;
+  const span = SHOOTING_STAR_AMBIENT_MAX_SEC - SHOOTING_STAR_AMBIENT_MIN_SEC;
+  state.ambientNextDelaySec = Math.max(
+    SHOOTING_STAR_AMBIENT_GRACE_SEC,
+    SHOOTING_STAR_AMBIENT_MIN_SEC + nextCometRandom(state) * span,
+  );
+}
+
+function clearShootingStarsIntoState(state) {
+  for (let i = 0; i < state.shootingStars.length; i += 1) {
+    const slot = state.shootingStars[i];
+    slot.active = false;
+    slot.exiting = false;
+    slot.exitElapsedSec = 0;
+    slot.ageSec = 0;
+    slot.fadeAlpha = 0;
+    slot.trailCount = 0;
+    slot.trailSampleAccum = 0;
+    slot.crossedIds.clear();
+  }
+  resetAmbientTimer(state);
+}
+
+function buildActiveShootingStarsSnapshot(state) {
+  const out = [];
+  for (let i = 0; i < state.shootingStars.length; i += 1) {
+    const s = state.shootingStars[i];
+    if (!s.active) continue;
+    const trail = new Array(s.trailCount);
+    for (let k = 0; k < s.trailCount; k += 1) {
+      trail[k] = { x: s.trailX[k], y: s.trailY[k] };
+    }
+    out.push({
+      id: s.id,
+      x: s.x,
+      y: s.y,
+      vx: s.vx,
+      vy: s.vy,
+      ageSec: s.ageSec,
+      maxLifeSec: s.maxLifeSec,
+      fadeAlpha: s.fadeAlpha,
+      trail,
+    });
+  }
+  return out;
+}
+
+function spawnShootingStarInState(state, targetOpt = null) {
+  let slot = null;
+  for (let i = 0; i < state.shootingStars.length; i += 1) {
+    if (!state.shootingStars[i].active) {
+      slot = state.shootingStars[i];
+      break;
+    }
+  }
+  if (!slot) {
+    return { ok: false, reason: "pool_full" };
+  }
+
+  const central = getCentralMassAndPos(state.x, state.y, state.m, state.isStar, state.count);
+  const cx = central.starCount > 0 ? central.cx : 0;
+  const cy = central.starCount > 0 ? central.cy : 0;
+  const rEntry = state.worldExtent * 1.08;
+  const bMin = 0.85;
+  const bMax = 2.55;
+  const defaultB = bMin + nextCometRandom(state) * (bMax - bMin);
+  const dirSign = nextCometRandom(state) < 0.5 ? 1 : -1;
+
+  // Validate optional target cue; ignore non-finite or malformed values safely (TC-12.2.11).
+  let tx = NaN;
+  let ty = NaN;
+  if (targetOpt && typeof targetOpt === "object") {
+    const candX = Number.isFinite(targetOpt.worldX) ? targetOpt.worldX : targetOpt.x;
+    const candY = Number.isFinite(targetOpt.worldY) ? targetOpt.worldY : targetOpt.y;
+    if (typeof candX === "number" && Number.isFinite(candX) && typeof candY === "number" && Number.isFinite(candY)) {
+      tx = candX;
+      ty = candY;
+    }
+  }
+
+  let sx;
+  let sy;
+  let dirX;
+  let dirY;
+  if (Number.isFinite(tx) && Number.isFinite(ty)) {
+    const rdx = tx - cx;
+    const rdy = ty - cy;
+    const rd = Math.hypot(rdx, rdy);
+    const phi = nextCometRandom(state) * TWO_PI;
+    // Pick a chord heading passing near target while clearing star collision floor by >= 0.85.
+    let aimX = tx;
+    let aimY = ty;
+    if (rd < bMin) {
+      const ux = rd > 1e-4 ? rdx / rd : Math.cos(phi);
+      const uy = rd > 1e-4 ? rdy / rd : Math.sin(phi);
+      aimX = cx + ux * 1.15;
+      aimY = cy + uy * 1.15;
+    }
+    const rx = aimX - cx;
+    const ry = aimY - cy;
+    const rAim = Math.hypot(rx, ry);
+    // Tangent perpendicular to radius vector ensures impact parameter equals rAim >= bMin!
+    dirX = dirSign * (-ry / rAim);
+    dirY = dirSign * (rx / rAim);
+    // Backtrack along chord to entry radius rEntry
+    const proj = (aimX - cx) * dirX + (aimY - cy) * dirY;
+    const backDist = Math.sqrt(Math.max(1.0, rEntry * rEntry - rAim * rAim)) + proj;
+    sx = aimX - dirX * backDist;
+    sy = aimY - dirY * backDist;
+  } else {
+    const alpha = nextCometRandom(state) * TWO_PI;
+    const px = Math.cos(alpha);
+    const py = Math.sin(alpha);
+    dirX = dirSign * (-py);
+    dirY = dirSign * px;
+    const halfChord = Math.sqrt(Math.max(1.0, rEntry * rEntry - defaultB * defaultB));
+    sx = cx + px * defaultB - dirX * halfChord;
+    sy = cy + py * defaultB - dirY * halfChord;
+  }
+
+  let speed;
+  if (central.starCount > 0) {
+    const r0 = Math.max(0.5, Math.hypot(sx - cx, sy - cy));
+    const vEsc = Math.sqrt((2 * state.G * central.mass) / r0);
+    // Keep base transit speed mass-independent (2.40..2.75 w.u./s -> crosses sky in ~3.3-3.9s
+    // inside maxLifeSec=4.5s) while flooring >= 1.48 * vEsc so even Singularity 2.50x never captures
+    // AND deflection angle scales strictly monotonically with starMassScale (TC-12.2.3)!
+    const hypBase = 2.40 + nextCometRandom(state) * 0.35;
+    speed = Math.max(hypBase, vEsc * 1.48);
+  } else {
+    speed = 2.6 + nextCometRandom(state) * 0.5;
+  }
+
+  const cometId = state.nextCometSerial++;
+  slot.active = true;
+  slot.id = cometId;
+  slot.x = sx;
+  slot.y = sy;
+  slot.vx = dirX * speed;
+  slot.vy = dirY * speed;
+  slot.ageSec = 0;
+  slot.maxLifeSec = SHOOTING_STAR_MAX_LIFE_SEC;
+  slot.exiting = false;
+  slot.exitElapsedSec = 0;
+  slot.fadeAlpha = 1;
+  slot.trailCount = 1;
+  slot.trailX[0] = sx;
+  slot.trailY[0] = sy;
+  slot.trailSampleAccum = 0;
+  slot.crossedIds.clear();
+
+  return {
+    ok: true,
+    id: cometId,
+    shootingStar: {
+      id: cometId,
+      x: slot.x,
+      y: slot.y,
+      vx: slot.vx,
+      vy: slot.vy,
+      ageSec: 0,
+      maxLifeSec: slot.maxLifeSec,
+      fadeAlpha: 1,
+      trail: [{ x: sx, y: sy }],
+    },
+  };
+}
+
+function computeCometAccel(state, px, py) {
+  let ax = 0;
+  let ay = 0;
+  const softEps = Math.max(state.eps, 0.25);
+  const eps2 = softEps * softEps;
+  const hasStars = state.starCountCached > 0;
+  for (let i = 0; i < state.count; i += 1) {
+    // Strictly pull toward stars when present (clean Keplerian hyperbola); gentle arc in starless skies.
+    if (hasStars && !state.isStar[i]) continue;
+    const dx = state.x[i] - px;
+    const dy = state.y[i] - py;
+    const r2 = dx * dx + dy * dy + eps2;
+    const invR = 1 / Math.sqrt(r2);
+    const scale = hasStars ? 1.0 : 0.08;
+    const f = state.G * state.m[i] * scale * invR * invR * invR;
+    ax += dx * f;
+    ay += dy * f;
+  }
+  return [ax, ay];
+}
+
+function stepShootingStarsSubstep(state, absDt, anySolo, shootingStarEvents) {
+  const central = getCentralMassAndPos(state.x, state.y, state.m, state.isStar, state.count);
+  state.starCountCached = central.starCount;
+  const refX = central.starCount > 0 ? central.cx : 0;
+  const refY = central.starCount > 0 ? central.cy : 0;
+  const exitR = state.worldExtent * SHOOTING_STAR_EXIT_FACTOR;
+
+  let worldCount = 0;
+  for (let i = 0; i < state.count; i += 1) {
+    if (!state.isStar[i]) worldCount += 1;
+  }
+
+  for (let c = 0; c < state.shootingStars.length; c += 1) {
+    const s = state.shootingStars[c];
+    if (!s.active) continue;
+
+    const prevX = s.x;
+    const prevY = s.y;
+    const prevR = Math.hypot(prevX - refX, prevY - refY);
+
+    // Symplectic Velocity-Verlet strictly on comet pool (never touches state.x/y/vx/vy/m/energy!)
+    const [ax0, ay0] = computeCometAccel(state, s.x, s.y);
+    const half = 0.5 * absDt;
+    s.vx += half * ax0;
+    s.vy += half * ay0;
+    s.x += absDt * s.vx;
+    s.y += absDt * s.vy;
+    const [ax1, ay1] = computeCometAccel(state, s.x, s.y);
+    s.vx += half * ax1;
+    s.vy += half * ay1;
+
+    s.ageSec += absDt;
+    s.trailSampleAccum += absDt;
+    if (s.trailSampleAccum >= SHOOTING_STAR_TRAIL_SAMPLE_SEC) {
+      s.trailSampleAccum -= SHOOTING_STAR_TRAIL_SAMPLE_SEC;
+      if (s.trailCount < SHOOTING_STAR_TRAIL_MAX) {
+        s.trailX[s.trailCount] = s.x;
+        s.trailY[s.trailCount] = s.y;
+        s.trailCount += 1;
+      } else {
+        s.trailX.copyWithin(0, 1);
+        s.trailY.copyWithin(0, 1);
+        s.trailX[SHOOTING_STAR_TRAIL_MAX - 1] = s.x;
+        s.trailY[SHOOTING_STAR_TRAIL_MAX - 1] = s.y;
+      }
+    }
+
+    const currR = Math.hypot(s.x - refX, s.y - refY);
+    if (!Number.isFinite(s.x) || !Number.isFinite(s.y) || !Number.isFinite(s.vx) || !Number.isFinite(s.vy)) {
+      s.active = false;
+      s.trailCount = 0;
+      s.crossedIds.clear();
+      continue;
+    }
+
+    // Check ring crossings against planets (or reference rings on empty sky)
+    if (worldCount > 0) {
+      for (let i = 0; i < state.count; i += 1) {
+        if (state.isStar[i]) continue;
+        const bodyId = state.ids[i];
+        if (s.crossedIds.has(bodyId)) continue;
+        const rOrb = Math.hypot(state.x[i] - refX, state.y[i] - refY);
+        if (rOrb <= 0.1 || currR > state.worldExtent * 1.05) continue;
+        const d0 = prevR - rOrb;
+        const d1 = currR - rOrb;
+        if ((d0 < 0 && d1 >= 0) || (d0 > 0 && d1 <= 0)) {
+          s.crossedIds.add(bodyId);
+          const mutedOrDimmed = state.muted[i] === 1 || (anySolo && state.solo[i] === 0);
+          if (mutedOrDimmed) continue;
+          const denom = d0 - d1;
+          const f = denom === 0 ? 0.5 : Math.max(0, Math.min(1, d0 / denom));
+          const wx = prevX + f * (s.x - prevX);
+          const wy = prevY + f * (s.y - prevY);
+          const noteInfo = getScaleNoteInfo(state.scaleId, state.noteIndex[i]);
+          shootingStarEvents.push({
+            cometId: s.id,
+            bodyId,
+            worldX: wx,
+            worldY: wy,
+            radialNorm: Math.max(0, Math.min(1, rOrb / state.worldExtent)),
+            screenXNorm: Math.max(-1, Math.min(1, wx / state.worldExtent)),
+            note: noteInfo.note,
+            noteSpoken: noteInfo.noteSpoken,
+            freqHz: noteInfo.freqHz,
+            intensity: 0.72,
+          });
+        }
+      }
+    } else {
+      for (let k = 0; k < EMPTY_SKY_PLUCK_RADII.length; k += 1) {
+        const key = `__empty_${k}`;
+        if (s.crossedIds.has(key)) continue;
+        const rRing = EMPTY_SKY_PLUCK_RADII[k];
+        if (currR > state.worldExtent * 1.05) continue;
+        const d0 = prevR - rRing;
+        const d1 = currR - rRing;
+        if ((d0 < 0 && d1 >= 0) || (d0 > 0 && d1 <= 0)) {
+          s.crossedIds.add(key);
+          const denom = d0 - d1;
+          const f = denom === 0 ? 0.5 : Math.max(0, Math.min(1, d0 / denom));
+          const wx = prevX + f * (s.x - prevX);
+          const wy = prevY + f * (s.y - prevY);
+          const noteInfo = computeNoteForRadius(rRing, state.rMin, state.rMax, state.scaleId, null, false);
+          shootingStarEvents.push({
+            cometId: s.id,
+            bodyId: key,
+            worldX: wx,
+            worldY: wy,
+            radialNorm: Math.max(0, Math.min(1, rRing / state.worldExtent)),
+            screenXNorm: Math.max(-1, Math.min(1, wx / state.worldExtent)),
+            note: noteInfo.note,
+            noteSpoken: noteInfo.noteSpoken,
+            freqHz: noteInfo.freqHz,
+            intensity: 0.65,
+          });
+        }
+      }
+    }
+
+    // Lifecycle & smooth tail fade-out over final SHOOTING_STAR_FADE_SEC (0.6 s)
+    const rAbs = Math.hypot(s.x, s.y);
+    if (!s.exiting && s.ageSec > 0.25 && rAbs > exitR) {
+      s.exiting = true;
+      s.exitElapsedSec = 0;
+    }
+    if (s.exiting) {
+      s.exitElapsedSec += absDt;
+    }
+    const lifeAlpha = Math.max(0, Math.min(1, (s.maxLifeSec - s.ageSec) / SHOOTING_STAR_FADE_SEC));
+    const exitAlpha = s.exiting ? Math.max(0, Math.min(1, 1 - s.exitElapsedSec / SHOOTING_STAR_FADE_SEC)) : 1;
+    s.fadeAlpha = Math.min(lifeAlpha, exitAlpha);
+    if (s.ageSec >= s.maxLifeSec || (s.exiting && s.exitElapsedSec >= SHOOTING_STAR_FADE_SEC)) {
+      s.active = false;
+      s.trailCount = 0;
+      s.crossedIds.clear();
+    }
+  }
 }
 
 function getCentralMassAndPos(x, y, m, isStar, count, vx = null, vy = null) {
@@ -170,6 +548,14 @@ function allocateSimState(presetId = "winter_solstice", scaleId = null) {
     nextBodySerial: 1,
     nextWorldIndex: 1,
     rngState: 0x51a7c3d1,
+    cometRngState: 0x2f6e2b1d,
+    nextCometSerial: 1,
+    ambientShootingStars: true,
+    ambientTimerSec: 0,
+    ambientNextDelaySec: SHOOTING_STAR_AMBIENT_MIN_SEC,
+    starMassScale: STAR_MASS_DEFAULT,
+    starCountCached: 1,
+    shootingStars: Array.from({ length: MAX_SHOOTING_STARS }, () => createShootingStarSlot()),
     dirty: false,
     secondArmEnabled: false,
     secondArmAngleDeg: SECOND_ARM_DEFAULT_DEG,
@@ -191,6 +577,8 @@ function allocateSimState(presetId = "winter_solstice", scaleId = null) {
     prevY: new Float64Array(CAP),
     renderPos: new Float64Array(CAP * 2),
     m: new Float64Array(CAP),
+    nominalStarMass: new Float64Array(CAP),
+    starAbsorbedMass: new Float64Array(CAP),
     radiusWorld: new Float64Array(CAP),
     isStar: new Uint8Array(CAP),
     starVariant: new Uint8Array(CAP),
@@ -472,6 +860,8 @@ function loadPresetIntoState(state, presetId) {
   // Dedication is gift-envelope state (intentionally preserved across presets/Reset!).
   state.secondArmEnabled = false;
   state.secondArmAngleDeg = SECOND_ARM_DEFAULT_DEG;
+  state.starMassScale = STAR_MASS_DEFAULT;
+  clearShootingStarsIntoState(state);
   state.lastMeridianEvents = [];
   state.ephemerisCache = null;
 
@@ -498,6 +888,8 @@ function loadPresetIntoState(state, presetId) {
     state.vx[i] = b.vx;
     state.vy[i] = b.vy;
     state.m[i] = b.mass;
+    state.nominalStarMass[i] = b.isStar ? b.mass : 0;
+    state.starAbsorbedMass[i] = 0;
     state.radiusWorld[i] = b.radiusWorld;
     state.hasRings[i] = b.hasRings ? 1 : 0;
     state.voices[i] = b.voice;
@@ -542,6 +934,8 @@ function swapRemoveIndex(state, idx) {
     state.prevX[idx] = state.prevX[last];
     state.prevY[idx] = state.prevY[last];
     state.m[idx] = state.m[last];
+    state.nominalStarMass[idx] = state.nominalStarMass[last];
+    state.starAbsorbedMass[idx] = state.starAbsorbedMass[last];
     state.radiusWorld[idx] = state.radiusWorld[last];
     state.isStar[idx] = state.isStar[last];
     state.starVariant[idx] = state.starVariant[last];
@@ -706,6 +1100,9 @@ function mergePair(state, i, j, mergedEvents) {
   state.vx[keep] = nvx;
   state.vy[keep] = nvy;
   state.m[keep] = totalM;
+  if (state.isStar[keep]) {
+    state.starAbsorbedMass[keep] += m2;
+  }
   state.radiusWorld[keep] = newR;
 
   swapRemoveIndex(state, drop);
@@ -786,10 +1183,11 @@ function substepGravity(state, stepDt) {
   }
 }
 
-function stepStateInternal(state, rawDtSec, wallNowMs) {
+function stepStateInternal(state, rawDtSec, wallNowMs, stepOpts = null) {
   const meridianEvents = [];
   const mergedEvents = [];
   const escapedEvents = [];
+  const shootingStarEvents = [];
   let watchdogRolledBack = false;
 
   // Tick visual timers even when paused
@@ -820,7 +1218,7 @@ function stepStateInternal(state, rawDtSec, wallNowMs) {
       state.renderPos[i * 2 + 1] = ry;
     }
     state.lastMeridianEvents = meridianEvents;
-    return { meridianEvents, mergedEvents, escapedEvents, watchdogRolledBack };
+    return { meridianEvents, mergedEvents, escapedEvents, shootingStarEvents, watchdogRolledBack };
   }
 
   const nowMs = Number.isFinite(wallNowMs) ? wallNowMs : state.simTime * 1000;
@@ -832,7 +1230,7 @@ function stepStateInternal(state, rawDtSec, wallNowMs) {
     restoreWatchdogSnapshot(state);
     state.accumulator = 0;
     state.lastMeridianEvents = meridianEvents;
-    return { meridianEvents, mergedEvents, escapedEvents, watchdogRolledBack: true };
+    return { meridianEvents, mergedEvents, escapedEvents, shootingStarEvents, watchdogRolledBack: true };
   }
   saveWatchdogSnapshot(state);
 
@@ -971,6 +1369,9 @@ function stepStateInternal(state, rawDtSec, wallNowMs) {
         }
       }
     }
+
+    // Strictly massless shooting star integration & ring-plucking (D-V12-5, D-V12-6)
+    stepShootingStarsSubstep(state, state.dt, anySolo, shootingStarEvents);
   }
 
   // Drop leftover simulated time if device stalled past maxSubstepsPerFrame (RT-P12)
@@ -1020,10 +1421,20 @@ function stepStateInternal(state, rawDtSec, wallNowMs) {
     state.renderPos[i * 2 + 1] = ry;
   }
 
+  // Rare ambient shooting star visitor (suppressed when paused, ambient Off, or Card overlay open; D-V12-2)
+  const suppressAmbient = Boolean(stepOpts && stepOpts.suppressAmbient);
+  if (state.ambientShootingStars && !suppressAmbient) {
+    state.ambientTimerSec += safeRealDt;
+    if (state.ambientTimerSec >= state.ambientNextDelaySec) {
+      resetAmbientTimer(state);
+      spawnShootingStarInState(state, null);
+    }
+  }
+
   // Save watchdog snapshot at end of every valid step so mid-run NaN rolls back to latest good frame (RT-S3)
   saveWatchdogSnapshot(state);
   state.lastMeridianEvents = meridianEvents;
-  return { meridianEvents, mergedEvents, escapedEvents, watchdogRolledBack };
+  return { meridianEvents, mergedEvents, escapedEvents, shootingStarEvents, watchdogRolledBack };
 }
 
 function hasAnySolo(state) {
@@ -1175,6 +1586,9 @@ function buildSnapshot(state) {
     ratiosLabel,
     secondArm: { enabled: state.secondArmEnabled, angleDeg: state.secondArmAngleDeg },
     dedication: state.dedication,
+    starMassScale: state.starMassScale,
+    stellarClass: getStellarClass(state.starMassScale),
+    shootingStars: buildActiveShootingStarsSnapshot(state),
   };
 }
 
@@ -1231,6 +1645,8 @@ function addBodyToState(state, spec) {
   state.vx[idx] = vx;
   state.vy[idx] = vy;
   state.m[idx] = mass;
+  state.nominalStarMass[idx] = 0;
+  state.starAbsorbedMass[idx] = 0;
   state.radiusWorld[idx] = spec && Number.isFinite(spec.radiusWorld) && spec.radiusWorld > 0
     ? spec.radiusWorld
     : planetRadiusWorld(mass);
@@ -1693,6 +2109,8 @@ function captureUndoSnapshotFromState(state) {
       muted: state.muted[i] === 1,
       solo: state.solo[i] === 1,
       fixedTriadDegree: state.fixedTriadDegree[i],
+      nominalStarMass: state.nominalStarMass[i],
+      starAbsorbedMass: state.starAbsorbedMass[i],
     });
   }
   return {
@@ -1712,6 +2130,7 @@ function captureUndoSnapshotFromState(state) {
     nextWorldIndex: state.nextWorldIndex,
     dirty: state.dirty,
     secondArm: { enabled: state.secondArmEnabled, angleDeg: state.secondArmAngleDeg },
+    starMassScale: state.starMassScale,
     bodies,
   };
 }
@@ -1748,6 +2167,18 @@ function restoreIntoState(state, snap) {
     state.secondArmAngleDeg = SECOND_ARM_DEFAULT_DEG;
   }
   state.count = snap.bodies.length;
+  const starBodiesInSnap = snap.bodies.filter((b) => b.isStar);
+  const nominalUnitMass = starBodiesInSnap.length >= 2 ? BINARY_STAR_MASS : M_STAR_DEFAULT;
+  let resolvedScale = STAR_MASS_DEFAULT;
+  if (typeof snap.starMassScale === "number" && Number.isFinite(snap.starMassScale)) {
+    resolvedScale = Math.max(STAR_MASS_MIN, Math.min(STAR_MASS_MAX, snap.starMassScale));
+  } else if (starBodiesInSnap.length > 0) {
+    const nominalTotal = starBodiesInSnap.length * nominalUnitMass;
+    const actualTotal = starBodiesInSnap.reduce((sum, b) => sum + b.mass, 0);
+    const derived = actualTotal / Math.max(1e-9, nominalTotal);
+    resolvedScale = Math.max(STAR_MASS_MIN, Math.min(STAR_MASS_MAX, derived));
+  }
+  state.starMassScale = resolvedScale;
 
   for (let i = 0; i < snap.bodies.length; i += 1) {
     const b = snap.bodies[i];
@@ -1762,6 +2193,18 @@ function restoreIntoState(state, snap) {
     state.vx[i] = b.vx;
     state.vy[i] = b.vy;
     state.m[i] = b.mass;
+    if (b.isStar) {
+      if (typeof b.nominalStarMass === "number" && b.nominalStarMass > 0) {
+        state.nominalStarMass[i] = b.nominalStarMass;
+        state.starAbsorbedMass[i] = typeof b.starAbsorbedMass === "number" && b.starAbsorbedMass >= 0 ? b.starAbsorbedMass : 0;
+      } else {
+        state.nominalStarMass[i] = nominalUnitMass;
+        state.starAbsorbedMass[i] = Math.max(0, b.mass - nominalUnitMass * resolvedScale);
+      }
+    } else {
+      state.nominalStarMass[i] = 0;
+      state.starAbsorbedMass[i] = 0;
+    }
     state.radiusWorld[i] = b.radiusWorld;
     state.hasRings[i] = b.hasRings ? 1 : 0;
     state.voices[i] = b.voice;
@@ -1783,6 +2226,7 @@ function restoreIntoState(state, snap) {
     buildClockworkElements(state);
   }
   rebaselineEnergy(state);
+  clearShootingStarsIntoState(state);
   return { ok: true };
 }
 
@@ -1816,8 +2260,8 @@ export function createEngine(initialOptions = {}) {
       return { ok: res.ok, snapshot: buildSnapshot(state), forcedGravity: res.forcedGravity, reason: res.reason };
     },
 
-    step(realDtSec, nowMs) {
-      return stepStateInternal(state, realDtSec, nowMs);
+    step(realDtSec, nowMs, opts) {
+      return stepStateInternal(state, realDtSec, nowMs, opts);
     },
 
     getMeridianEvents() {
@@ -2167,6 +2611,125 @@ export function createEngine(initialOptions = {}) {
       return state.dedication;
     },
 
+    getStarMassScale() {
+      return state.starMassScale;
+    },
+
+    getStellarClass() {
+      return getStellarClass(state.starMassScale);
+    },
+
+    setStarMassScale(rawScale, opts = {}) {
+      if (typeof rawScale !== "number") {
+        return { ok: false, reason: "invalid_primitive" };
+      }
+      if (!Number.isFinite(rawScale)) {
+        return { ok: false, reason: "non_finite" };
+      }
+      const oldCentral = getCentralMassAndPos(state.x, state.y, state.m, state.isStar, state.count, state.vx, state.vy);
+      if (oldCentral.starCount === 0) {
+        return { ok: false, reason: "no_star" };
+      }
+      const clampedScale = Math.max(STAR_MASS_MIN, Math.min(STAR_MASS_MAX, rawScale));
+      const oldTotStarM = oldCentral.mass;
+      let newTotStarM = 0;
+
+      for (let i = 0; i < state.count; i += 1) {
+        if (!state.isStar[i]) continue;
+        const nom = state.nominalStarMass[i] > 0
+          ? state.nominalStarMass[i]
+          : (oldCentral.starCount >= 2 ? BINARY_STAR_MASS : M_STAR_DEFAULT);
+        state.nominalStarMass[i] = nom;
+        const nextM = nom * clampedScale + state.starAbsorbedMass[i];
+        state.m[i] = nextM;
+        newTotStarM += nextM;
+      }
+
+      const starVelRatio = Math.sqrt(newTotStarM / Math.max(1e-12, oldTotStarM));
+      const oldPlanetVel = new Map();
+      if (state.physicsMode === "clockwork" && state.clockworkAvailable) {
+        for (let i = 0; i < state.count; i += 1) {
+          if (!state.isStar[i]) {
+            oldPlanetVel.set(i, { vx: state.vx[i], vy: state.vy[i] });
+          }
+        }
+      }
+
+      // Binary companion velocity rescaling keeps binary cleanly bound in both Gravity & Clockwork (Trap T-4)
+      if (oldCentral.starCount >= 2) {
+        for (let i = 0; i < state.count; i += 1) {
+          if (!state.isStar[i]) continue;
+          state.vx[i] = oldCentral.cvx + (state.vx[i] - oldCentral.cvx) * starVelRatio;
+          state.vy[i] = oldCentral.cvy + (state.vy[i] - oldCentral.cvy) * starVelRatio;
+        }
+      }
+
+      // Clockwork mode (Trap T-3): rescale planet relative velocities by sqrt(mu_new/mu_old) so (a,e,pos,pitch) stay invariant!
+      if (state.physicsMode === "clockwork" && state.clockworkAvailable) {
+        const newPlanetVel = new Map();
+        for (let i = 0; i < state.count; i += 1) {
+          if (state.isStar[i]) continue;
+          const cw = state.clockworkElements[i];
+          if (cw && cw.kind === "moon") continue;
+          const muOld = state.G * (oldTotStarM + state.m[i]);
+          const muNew = state.G * (newTotStarM + state.m[i]);
+          const vScale = Math.sqrt(muNew / Math.max(1e-12, muOld));
+          state.vx[i] = oldCentral.cvx + (state.vx[i] - oldCentral.cvx) * vScale;
+          state.vy[i] = oldCentral.cvy + (state.vy[i] - oldCentral.cvy) * vScale;
+          newPlanetVel.set(i, { vx: state.vx[i], vy: state.vy[i] });
+        }
+        // Shift moons coherently with their primary planet's velocity delta
+        for (let i = 0; i < state.count; i += 1) {
+          const cw = state.clockworkElements[i];
+          if (!cw || cw.kind !== "moon") continue;
+          const prevP = oldPlanetVel.get(cw.primaryIdx);
+          const nextP = newPlanetVel.get(cw.primaryIdx);
+          if (prevP && nextP) {
+            state.vx[i] += nextP.vx - prevP.vx;
+            state.vy[i] += nextP.vy - prevP.vy;
+          }
+        }
+        buildClockworkElements(state);
+      }
+
+      const prevScale = state.starMassScale;
+      state.starMassScale = clampedScale;
+      if (clampedScale !== prevScale) {
+        state.dirty = true;
+      }
+      applyGalileanBoost(state.x, state.y, state.vx, state.vy, state.m, state.count, false);
+      computeAccelerations(state.x, state.y, state.m, state.ax, state.ay, state.count, state.G, state.eps);
+      rebaselineEnergy(state);
+      void opts;
+
+      return {
+        ok: true,
+        starMassScale: state.starMassScale,
+        stellarClass: getStellarClass(state.starMassScale),
+      };
+    },
+
+    launchShootingStar(targetWorldPos = null) {
+      return spawnShootingStarInState(state, targetWorldPos);
+    },
+
+    setAmbientShootingStars(enabled) {
+      const next = Boolean(enabled);
+      if (next && !state.ambientShootingStars) {
+        resetAmbientTimer(state);
+      }
+      state.ambientShootingStars = next;
+      return { ok: true, enabled: state.ambientShootingStars };
+    },
+
+    getAmbientShootingStars() {
+      return state.ambientShootingStars;
+    },
+
+    clearShootingStars() {
+      clearShootingStarsIntoState(state);
+    },
+
     setDedication(raw) {
       const cleaned = sanitizeDedicationWithMeta(raw);
       // V5 lifecycle (D-V11-3): dedication is gift-envelope state, NOT dirty-tracked!
@@ -2255,8 +2818,8 @@ export function createEngine(initialOptions = {}) {
 // Pure functional exports for QA_PLAN §1 & isolated node --test verification
 // =========================================================================
 
-export function stepSimulation(state, rawDtSec, wallNowMs) {
-  const events = stepStateInternal(state, rawDtSec, wallNowMs);
+export function stepSimulation(state, rawDtSec, wallNowMs, stepOpts = null) {
+  const events = stepStateInternal(state, rawDtSec, wallNowMs, stepOpts);
   return { state, events };
 }
 
@@ -2303,6 +2866,22 @@ export {
   WAV_SAMPLE_RATE,
   WAV_FADE_IN_SEC,
   WAV_TAIL_FADE_SEC,
+  STAR_MASS_MIN,
+  STAR_MASS_DEFAULT,
+  STAR_MASS_MAX,
+  STAR_MASS_STEP,
+  MAX_SHOOTING_STARS,
+  SHOOTING_STAR_MAX_LIFE_SEC,
+  SHOOTING_STAR_FADE_SEC,
+  SHOOTING_STAR_EXIT_FACTOR,
+  SHOOTING_STAR_AMBIENT_GRACE_SEC,
+  SHOOTING_STAR_AMBIENT_MIN_SEC,
+  SHOOTING_STAR_AMBIENT_MAX_SEC,
+  AMBIENT_COMET_GRACE_SEC,
+  AMBIENT_COMET_MIN_SEC,
+  AMBIENT_COMET_MAX_SEC,
+  EMPTY_SKY_PLUCK_RADII,
+  getStellarClass,
   PRESETS,
   encodeBlueprintRaw as encodeBlueprint,
   decodeBlueprint,

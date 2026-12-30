@@ -127,6 +127,7 @@ export function createCamera(init = {}) {
   let cx = base.cx;
   let cy = base.cy;
   let skyRadius = base.skyRadius;
+  let starMassScale = 1.0;
 
   // Active recentering tween
   let hasCustomOffset = false;
@@ -199,6 +200,12 @@ export function createCamera(init = {}) {
       cy = targetCy;
       skyRadius = targetSkyRadius;
       tweenActive = false;
+    }
+  }
+
+  function setStarMassScale(scale) {
+    if (Number.isFinite(scale) && scale > 0) {
+      starMassScale = scale;
     }
   }
 
@@ -336,9 +343,10 @@ export function createCamera(init = {}) {
    * @param {Float64Array|Float32Array|Array<number>|null} renderPositions
    * @param {number} nowMs
    */
-  function recordFrame(bodies, renderPositions, nowMs) {
+  function recordFrame(bodies, renderPositions, nowMs, massScale) {
     if (!Array.isArray(bodies)) return;
     const t = Number.isFinite(nowMs) ? nowMs : 0;
+    const sScale = Number.isFinite(massScale) ? massScale : starMassScale;
     const slot = historyFrames[historyWriteIdx];
     slot.timeMs = t;
 
@@ -369,8 +377,8 @@ export function createCamera(init = {}) {
       entry.x = cx + wx * scale;
       entry.y = cy - wy * scale;
       entry.radiusCss = b.isStar
-        ? getStarRadiusCss(skyRadius, starCount, b.starVariant || 0)
-        : getBodyRadiusCss(b.mass, b.archetype || 0, base.isMobilePortrait, b.triadIndex ?? -1);
+        ? getStarRadiusCss(skyRadius, starCount, b.starVariant || 0, sScale)
+        : getBodyRadiusCss(b.mass, b.archetype || 0, base.isMobilePortrait, b.triadIndex ?? -1, skyRadius);
       count += 1;
     }
 
@@ -381,10 +389,10 @@ export function createCamera(init = {}) {
   }
 
   /**
-   * Swept 150ms capsule hit-test against rendered (interpolated) screen positions (RT-R2, UX_SPEC §7.1).
+   * Swept 150ms capsule hit-test against rendered (interpolated) screen positions (RT-R2, UX_SPEC §7.1, UX_SPEC_V1_2 §3.4).
    * Mouse hit radius: max(R + 8, 16) CSS px.
    * Touch hit radius: max(R + 12, 22) CSS px.
-   * Star hit radius: 1.35 * R_star CSS px (orbiting worlds always take priority over stars).
+   * Star hit radius: max(1.35 * R_star, 22) CSS px (>= 44x44 tap target; orbiting worlds always take priority over stars).
    *
    * @param {number} cssX
    * @param {number} cssY
@@ -392,9 +400,10 @@ export function createCamera(init = {}) {
    * @param {Array<object>} bodies
    * @param {Float64Array|Float32Array|Array<number>|null} renderPositions
    * @param {number} [nowMs]
+   * @param {number} [massScale]
    * @returns {{ bodyId: string | null, isStar: boolean }}
    */
-  function hitTestSwept(cssX, cssY, pointerType, bodies, renderPositions, nowMs) {
+  function hitTestSwept(cssX, cssY, pointerType, bodies, renderPositions, nowMs, massScale) {
     if (!Number.isFinite(cssX) || !Number.isFinite(cssY) || !Array.isArray(bodies) || bodies.length === 0) {
       return { bodyId: null, isStar: false };
     }
@@ -407,6 +416,7 @@ export function createCamera(init = {}) {
     const minTimeMs = refTimeMs - HIT_HISTORY_WINDOW_MS;
     const isTouch = pointerType === "touch";
     const scale = getScale();
+    const sScale = Number.isFinite(massScale) ? massScale : starMassScale;
 
     let starCount = 0;
     for (let i = 0; i < bodies.length; i += 1) {
@@ -436,11 +446,11 @@ export function createCamera(init = {}) {
       const currY = cy - wy * scale;
       const isStar = Boolean(b.isStar);
       const rCss = isStar
-        ? getStarRadiusCss(skyRadius, starCount, b.starVariant || 0)
-        : getBodyRadiusCss(b.mass, b.archetype || 0, base.isMobilePortrait, b.triadIndex ?? -1);
+        ? getStarRadiusCss(skyRadius, starCount, b.starVariant || 0, sScale)
+        : getBodyRadiusCss(b.mass, b.archetype || 0, base.isMobilePortrait, b.triadIndex ?? -1, skyRadius);
 
       const hitRadius = isStar
-        ? rCss * 1.35
+        ? Math.max(rCss * 1.35, 22)
         : isTouch
           ? Math.max(rCss + 12, 22)
           : Math.max(rCss + 8, 16);
@@ -512,6 +522,7 @@ export function createCamera(init = {}) {
     resize,
     setWorldExtent,
     setReducedMotion,
+    setStarMassScale,
     setSkyOffset,
     update,
     worldToScreen,

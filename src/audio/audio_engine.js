@@ -18,7 +18,8 @@
 import { ARM_B_GAIN } from "../engine/constants.js";
 import { SCALE_ID_SET } from "./dsp/scales.js";
 import {
-  VOICE_ID_SET,
+  SYNTH_VOICE_ID_SET,
+  STARDUST_GAIN,
   ENVELOPE_FLOOR,
   buildEnvelopeSchedule,
   getVoiceStopTime,
@@ -28,7 +29,7 @@ import { generateReverbIR, DEFAULT_RT60_SEC } from "./dsp/reverb_ir.js";
 import { LIMITER_CEILING, createSoftClipCurve } from "./dsp/limiter.js";
 import { renderOfflineWav as renderOfflineWavDsp } from "./dsp/offline_wav.js";
 
-export { ARM_B_GAIN };
+export { ARM_B_GAIN, STARDUST_GAIN };
 export const MAX_ACTIVE_VOICES = 16;
 export const MAX_CHIMES_PER_FRAME = 4;
 export const STEAL_FADE_SEC = 0.010;
@@ -344,9 +345,11 @@ export function createAudioEngine(options = {}) {
     if (!ctx || disposed || state !== "running") return false;
     if (!Number.isFinite(freqHz) || freqHz <= 0) return false;
 
-    const safeVoice = VOICE_ID_SET.has(voiceId) ? voiceId : "celesta";
+    const safeVoice = SYNTH_VOICE_ID_SET.has(voiceId) ? voiceId : "celesta";
     const safePan = Number.isFinite(pan) ? Math.max(-1, Math.min(1, pan)) : 0;
-    const safeIntensity = Number.isFinite(intensity) ? Math.max(0.1, Math.min(1.0, intensity)) : 0.8;
+    const baseIntensity = Number.isFinite(intensity) ? Math.max(0.1, Math.min(1.0, intensity)) : 0.8;
+    // D-V12-7 / M-V12-11: Apply -4 dB attenuation strictly once for stardust plucks.
+    const safeIntensity = safeVoice === "stardust" ? baseIntensity * STARDUST_GAIN : baseIntensity;
     const safeOffset = Number.isFinite(subFrameOffsetSec)
       ? Math.max(0, Math.min(0.04, subFrameOffsetSec))
       : 0;
@@ -597,6 +600,18 @@ export function createAudioEngine(options = {}) {
     return playOneVoice(voice, freqHz, pan, 0.72, 0);
   }
 
+  function triggerShootingStarPluck(event) {
+    if (!event || state !== "running" || !ctx || disposed || event.mutedOrDimmed) {
+      return false;
+    }
+    const pan = Number.isFinite(event.pan)
+      ? event.pan
+      : Number.isFinite(event.screenXNorm)
+        ? event.screenXNorm
+        : 0;
+    return playOneVoice("stardust", event.freqHz, pan, event.intensity, event.subFrameOffsetSec);
+  }
+
   function updateDrone(params = {}) {
     if (!ctx || !droneBus || disposed) return;
     const now = ctx.currentTime || 0;
@@ -763,6 +778,8 @@ export function createAudioEngine(options = {}) {
     setVolume,
     setScale,
     triggerChime,
+    triggerShootingStarPluck,
+    playShootingStarPluck: triggerShootingStarPluck,
     previewVoice,
     updateDrone,
     suspendOnHide,

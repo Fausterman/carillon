@@ -7,6 +7,7 @@
 
 import { synthesizeKarplusStrong } from "./karplus_strong.js";
 
+// Planet voices stay strictly 4 items (2-bit v2 blueprint packing invariant, T-1).
 export const VOICE_IDS = Object.freeze([
   "celesta",
   "harp",
@@ -15,9 +16,13 @@ export const VOICE_IDS = Object.freeze([
 ]);
 
 export const VOICE_ID_SET = new Set(VOICE_IDS);
+export const AUDIO_ONLY_VOICE_IDS = Object.freeze(["stardust"]);
+export const SYNTH_VOICE_IDS = Object.freeze([...VOICE_IDS, ...AUDIO_ONLY_VOICE_IDS]);
+export const SYNTH_VOICE_ID_SET = new Set(SYNTH_VOICE_IDS);
 export const MIN_ATTACK_SEC = 0.004;
 export const NYQUIST_SAFE_RATIO = 0.45;
 export const ENVELOPE_FLOOR = 1e-4;
+export const STARDUST_GAIN = Math.pow(10, -4 / 20); // -4 dB relative to meridian chimes (D-V12-7)
 
 // Antique horological bell inharmonic partial ratios (RT-A11)
 export const BRASS_BELL_PARTIALS = Object.freeze([1.0, 2.0, 2.756, 4.07, 5.404, 6.7]);
@@ -31,11 +36,18 @@ const BRASS_BELL_MODES = Object.freeze([
   Object.freeze({ ratio: 6.7, amp: 0.05, decaySec: 0.22 }),
 ]);
 
+const STARDUST_MODES = Object.freeze([
+  Object.freeze({ ratio: 1.0, amp: 0.62, decaySec: 1.05 }),
+  Object.freeze({ ratio: 2.0, amp: 0.28, decaySec: 0.68 }),
+  Object.freeze({ ratio: 3.0, amp: 0.14, decaySec: 0.42 }),
+]);
+
 const VOICE_ENVELOPE_CONFIGS = Object.freeze({
   celesta: Object.freeze({ attackSec: 0.005, defaultDecaySec: 1.45, bufferDurSec: 1.75 }),
   harp: Object.freeze({ attackSec: 0.0045, defaultDecaySec: 1.85, bufferDurSec: 2.1 }),
   brass_bell: Object.freeze({ attackSec: 0.006, defaultDecaySec: 2.35, bufferDurSec: 2.6 }),
   glass_bowl: Object.freeze({ attackSec: 0.018, defaultDecaySec: 2.30, bufferDurSec: 2.6 }),
+  stardust: Object.freeze({ attackSec: 0.007, defaultDecaySec: 1.15, bufferDurSec: 1.45 }),
 });
 
 const VOICE_BUFFER_CACHE = new Map();
@@ -53,23 +65,17 @@ export function clearVoiceBufferCache() {
  * @param {string} voiceId
  */
 export function getVoiceEnvelopeConfig(voiceId) {
-  const safeId = VOICE_ID_SET.has(voiceId) ? voiceId : "celesta";
+  const safeId = SYNTH_VOICE_ID_SET.has(voiceId) ? voiceId : "celesta";
   return VOICE_ENVELOPE_CONFIGS[safeId];
 }
 
-/**
- * Return Brass Bell partials strictly below 0.45 * sampleRate (RT-A11 aliasing guard).
- * @param {number} freqHz
- * @param {number} sampleRate
- * @returns {Array<{ ratio: number, freqHz: number, amp: number, decaySec: number }>}
- */
-export function getActiveBrassBellPartials(freqHz, sampleRate) {
+function filterPartialsBelowNyquist(modes, freqHz, sampleRate) {
   const safeFreq = Math.max(20, Number.isFinite(freqHz) ? freqHz : 440);
   const safeFs = Number.isFinite(sampleRate) && sampleRate >= 8000 ? sampleRate : 44100;
   const nyquistLimit = NYQUIST_SAFE_RATIO * safeFs;
   const active = [];
-  for (let i = 0; i < BRASS_BELL_MODES.length; i += 1) {
-    const mode = BRASS_BELL_MODES[i];
+  for (let i = 0; i < modes.length; i += 1) {
+    const mode = modes[i];
     const partialHz = safeFreq * mode.ratio;
     if (partialHz < nyquistLimit) {
       active.push({
@@ -81,6 +87,26 @@ export function getActiveBrassBellPartials(freqHz, sampleRate) {
     }
   }
   return active;
+}
+
+/**
+ * Return Brass Bell partials strictly below 0.45 * sampleRate (RT-A11 aliasing guard).
+ * @param {number} freqHz
+ * @param {number} sampleRate
+ * @returns {Array<{ ratio: number, freqHz: number, amp: number, decaySec: number }>}
+ */
+export function getActiveBrassBellPartials(freqHz, sampleRate) {
+  return filterPartialsBelowNyquist(BRASS_BELL_MODES, freqHz, sampleRate);
+}
+
+/**
+ * Return Stardust crystalline shimmer partials strictly below 0.45 * sampleRate (TC-12.3.3).
+ * @param {number} freqHz
+ * @param {number} sampleRate
+ * @returns {Array<{ ratio: number, freqHz: number, amp: number, decaySec: number }>}
+ */
+export function getActiveStardustPartials(freqHz, sampleRate) {
+  return filterPartialsBelowNyquist(STARDUST_MODES, freqHz, sampleRate);
 }
 
 /**
@@ -255,6 +281,41 @@ function synthesizeGlassBowl(freqHz, sampleRate, durationSec) {
   return finalizeBuffer(raw, sampleRate, 0.74);
 }
 
+function synthesizeStardust(freqHz, sampleRate, durationSec) {
+  const len = Math.max(64, Math.round(durationSec * sampleRate));
+  const raw = new Float64Array(len);
+  const partials = getActiveStardustPartials(freqHz, sampleRate);
+  const nyquistLimit = NYQUIST_SAFE_RATIO * sampleRate;
+
+  const modeCount = partials.length;
+  const omegas = new Float64Array(modeCount);
+  const invTaus = new Float64Array(modeCount);
+  const amps = new Float64Array(modeCount);
+  for (let m = 0; m < modeCount; m += 1) {
+    omegas[m] = 2 * Math.PI * partials[m].freqHz;
+    invTaus[m] = 1 / partials[m].decaySec;
+    amps[m] = partials[m].amp;
+  }
+
+  const shimmerHz = freqHz * 1.0014;
+  const hasAirBeat = shimmerHz < nyquistLimit;
+  const wAir = 2 * Math.PI * shimmerHz;
+
+  for (let i = 0; i < len; i += 1) {
+    const t = i / sampleRate;
+    const onset = 1 - Math.exp(-t / 0.0016);
+    let sample = 0;
+    for (let m = 0; m < modeCount; m += 1) {
+      sample += amps[m] * Math.exp(-t * invTaus[m]) * Math.sin(omegas[m] * t);
+    }
+    if (hasAirBeat) {
+      sample += 0.14 * Math.exp(-t / 1.1) * Math.sin(wAir * t);
+    }
+    raw[i] = sample * onset;
+  }
+  return finalizeBuffer(raw, sampleRate, 0.72);
+}
+
 /**
  * Synthesize a normalized mono Float32Array voice waveform at runtime sampleRate.
  * Cached by (sampleRate, voiceId, roundedHz).
@@ -265,7 +326,7 @@ function synthesizeGlassBowl(freqHz, sampleRate, durationSec) {
  * @returns {Float32Array}
  */
 export function synthesizeVoiceBuffer(voiceId, freqHz, sampleRate, durationSec) {
-  const safeVoice = VOICE_ID_SET.has(voiceId) ? voiceId : "celesta";
+  const safeVoice = SYNTH_VOICE_ID_SET.has(voiceId) ? voiceId : "celesta";
   const safeFs = Number.isFinite(sampleRate) && sampleRate >= 8000 ? Math.round(sampleRate) : 44100;
   const cfg = getVoiceEnvelopeConfig(safeVoice);
   const safeDur = Math.max(
@@ -294,6 +355,8 @@ export function synthesizeVoiceBuffer(voiceId, freqHz, sampleRate, durationSec) 
     buf = synthesizeBrassBell(safeFreq, safeFs, safeDur);
   } else if (safeVoice === "glass_bowl") {
     buf = synthesizeGlassBowl(safeFreq, safeFs, safeDur);
+  } else if (safeVoice === "stardust") {
+    buf = synthesizeStardust(safeFreq, safeFs, safeDur);
   } else {
     buf = synthesizeCelesta(safeFreq, safeFs, safeDur);
   }
