@@ -28,6 +28,23 @@
 @property --c-card-rule   { syntax: "<color>"; inherits: true; initial-value: rgba(212, 175, 106, 0.56); }
 @property --c-input       { syntax: "<color>"; inherits: true; initial-value: rgba(7, 11, 20, 0.48); }
 @property --c-handle      { syntax: "<color>"; inherits: true; initial-value: #E8C987; }
+@property --c-star-ghost-border { syntax: "<color>"; inherits: true; initial-value: rgba(212, 175, 106, 0.56); }
+@property --c-star-amber-bg     { syntax: "<color>"; inherits: true; initial-value: rgba(212, 107, 52, 0.16); }
+@property --c-star-amber-bdr    { syntax: "<color>"; inherits: true; initial-value: rgba(232, 139, 84, 0.66); }
+@property --c-star-amber-txt    { syntax: "<color>"; inherits: true; initial-value: #F6C296; }
+@property --c-star-amber-dot    { syntax: "<color>"; inherits: true; initial-value: #E88B54; }
+@property --c-star-gold-bg      { syntax: "<color>"; inherits: true; initial-value: rgba(212, 175, 106, 0.15); }
+@property --c-star-gold-bdr     { syntax: "<color>"; inherits: true; initial-value: rgba(212, 175, 106, 0.56); }
+@property --c-star-gold-txt     { syntax: "<color>"; inherits: true; initial-value: #E8C987; }
+@property --c-star-gold-dot     { syntax: "<color>"; inherits: true; initial-value: #F5CC7A; }
+@property --c-star-blue-bg      { syntax: "<color>"; inherits: true; initial-value: rgba(104, 168, 242, 0.16); }
+@property --c-star-blue-bdr     { syntax: "<color>"; inherits: true; initial-value: rgba(136, 192, 255, 0.60); }
+@property --c-star-blue-txt     { syntax: "<color>"; inherits: true; initial-value: #B9DBFF; }
+@property --c-star-blue-dot     { syntax: "<color>"; inherits: true; initial-value: #88C0FF; }
+@property --c-star-sing-bg      { syntax: "<color>"; inherits: true; initial-value: rgba(232, 201, 135, 0.14); }
+@property --c-star-sing-bdr     { syntax: "<color>"; inherits: true; initial-value: rgba(212, 175, 106, 0.56); }
+@property --c-star-sing-txt     { syntax: "<color>"; inherits: true; initial-value: #F3ECE0; }
+@property --c-star-sing-dot     { syntax: "<color>"; inherits: true; initial-value: #FFF6DC; }
 
 :root,
 :root[data-theme="midnight"] {
@@ -57,6 +74,24 @@
   --c-input:       rgba(7, 11, 20, 0.48);
   --c-input-border: var(--c-track);
   --c-handle:      #E8C987;
+  --c-star-ghost-border: rgba(212, 175, 106, 0.56);
+  --c-star-amber-bg:     rgba(212, 107, 52, 0.16);
+  --c-star-amber-bdr:    rgba(232, 139, 84, 0.66);
+  --c-star-amber-txt:    #F6C296;
+  --c-star-amber-dot:    #E88B54;
+  --c-star-gold-bg:      rgba(212, 175, 106, 0.15);
+  --c-star-gold-bdr:     rgba(212, 175, 106, 0.56);
+  --c-star-gold-txt:     #E8C987;
+  --c-star-gold-dot:     #F5CC7A;
+  --c-star-blue-bg:      rgba(104, 168, 242, 0.16);
+  --c-star-blue-bdr:     rgba(136, 192, 255, 0.60);
+  --c-star-blue-txt:     #B9DBFF;
+  --c-star-blue-dot:     #88C0FF;
+  --c-star-sing-bg:      rgba(232, 201, 135, 0.14);
+  --c-star-sing-bdr:     rgba(212, 175, 106, 0.56);
+  --c-star-sing-txt:     #F3ECE0;
+  --c-star-sing-dot:     #FFF6DC;
+  --c-star-sing-ring:    #F4C872;
   --c-matte:       #070B14;
   --c-thumb-fill:  #F3ECE0;
   --c-thumb-ring:  transparent;
@@ -129,7 +164,24 @@
     --c-card var(--t-chrome) var(--ease-out),
     --c-card-rule var(--t-chrome) var(--ease-out),
     --c-input var(--t-chrome) var(--ease-out),
-    --c-handle var(--t-chrome) var(--ease-out);
+    --c-handle var(--t-chrome) var(--ease-out),
+    --c-star-ghost-border var(--t-chrome) var(--ease-out),
+    --c-star-amber-bg var(--t-chrome) var(--ease-out),
+    --c-star-amber-bdr var(--t-chrome) var(--ease-out),
+    --c-star-amber-txt var(--t-chrome) var(--ease-out),
+    --c-star-amber-dot var(--t-chrome) var(--ease-out),
+    --c-star-gold-bg var(--t-chrome) var(--ease-out),
+    --c-star-gold-bdr var(--t-chrome) var(--ease-out),
+    --c-star-gold-txt var(--t-chrome) var(--ease-out),
+    --c-star-gold-dot var(--t-chrome) var(--ease-out),
+    --c-star-blue-bg var(--t-chrome) var(--ease-out),
+    --c-star-blue-bdr var(--t-chrome) var(--ease-out),
+    --c-star-blue-txt var(--t-chrome) var(--ease-out),
+    --c-star-blue-dot var(--t-chrome) var(--ease-out),
+    --c-star-sing-bg var(--t-chrome) var(--ease-out),
+    --c-star-sing-bdr var(--t-chrome) var(--ease-out),
+    --c-star-sing-txt var(--t-chrome) var(--ease-out),
+    --c-star-sing-dot var(--t-chrome) var(--ease-out);
 }
 
 :root[data-theme="daylight"] {
@@ -159,6 +211,24 @@
   --c-input:       rgba(255, 255, 255, 0.56);
   --c-input-border: var(--c-track);
   --c-handle:      #6E4D16;
+  --c-star-ghost-border: rgba(110, 77, 22, 0.68);
+  --c-star-amber-bg:     rgba(181, 97, 52, 0.12);
+  --c-star-amber-bdr:    rgba(122, 52, 20, 0.68);
+  --c-star-amber-txt:    #7A3414;
+  --c-star-amber-dot:    #A44E22;
+  --c-star-gold-bg:      rgba(110, 77, 22, 0.10);
+  --c-star-gold-bdr:     rgba(110, 77, 22, 0.68);
+  --c-star-gold-txt:     #5E4010;
+  --c-star-gold-dot:     #6E4D16;
+  --c-star-blue-bg:      rgba(42, 77, 124, 0.11);
+  --c-star-blue-bdr:     rgba(42, 77, 124, 0.66);
+  --c-star-blue-txt:     #1F4270;
+  --c-star-blue-dot:     #2A4D7C;
+  --c-star-sing-bg:      rgba(30, 26, 22, 0.09);
+  --c-star-sing-bdr:     rgba(30, 26, 22, 0.56);
+  --c-star-sing-txt:     #1E1A16;
+  --c-star-sing-dot:     #161311;
+  --c-star-sing-ring:    #6E4D16;
   --c-matte:       #EBE3D2;
   --c-thumb-fill:  #F4EFE4;
   --c-thumb-ring:  #1E1A16;
@@ -392,6 +462,31 @@ input:focus-visible,
   .arm-handle:focus-visible {
     outline-offset: 0px;
   }
+}
+
+/* Transparent keyboard focus proxy over central star (pointer-events: none, NO data-chrome) */
+.star-focus-target {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 44px;
+  height: 44px;
+  margin: -22px 0 0 -22px;
+  border-radius: 50%;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  z-index: 4;
+  pointer-events: none;
+}
+
+.star-focus-target:focus {
+  outline: none;
+}
+
+.star-focus-target:focus-visible {
+  outline: 2px solid var(--c-focus);
+  outline-offset: 2px;
 }
 
 /* Chrome suppressed completely from frame 0 while Greeting Card veil is active */
@@ -1388,6 +1483,223 @@ body.has-dock-tooltip .whisper-slot:not(.is-interactive) {
   box-shadow: inset 0 0 0 1px var(--c-hairline);
 }
 
+.inspector-swatch.is-star-singularity {
+  box-shadow: 0 0 0 2px var(--c-star-sing-ring);
+}
+
+.inspector-mode-group {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.inspector[data-mode="star"] .inspector-body,
+.inspector[data-mode="star"] .inspector-mode-group {
+  gap: 12px;
+}
+
+/* Star Inspector Controls (UX_SPEC_V1_2 §3.2) */
+.star-class-group {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.star-class-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--c-star-gold-bdr);
+  background: var(--c-star-gold-bg);
+  color: var(--c-star-gold-txt);
+}
+
+.star-class-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-pill);
+  flex: 0 0 6px;
+  background: var(--c-star-gold-dot);
+}
+
+.star-class-badge[data-class="amber_dwarf"] {
+  border-color: var(--c-star-amber-bdr);
+  background: var(--c-star-amber-bg);
+  color: var(--c-star-amber-txt);
+}
+
+.star-class-badge[data-class="amber_dwarf"] .star-class-dot {
+  background: var(--c-star-amber-dot);
+}
+
+.star-class-badge[data-class="golden_sun"] {
+  border-color: var(--c-star-gold-bdr);
+  background: var(--c-star-gold-bg);
+  color: var(--c-star-gold-txt);
+}
+
+.star-class-badge[data-class="golden_sun"] .star-class-dot {
+  background: var(--c-star-gold-dot);
+}
+
+.star-class-badge[data-class="blue_giant"] {
+  border-color: var(--c-star-blue-bdr);
+  background: var(--c-star-blue-bg);
+  color: var(--c-star-blue-txt);
+}
+
+.star-class-badge[data-class="blue_giant"] .star-class-dot {
+  background: var(--c-star-blue-dot);
+}
+
+.star-class-badge[data-class="singularity"] {
+  border-color: var(--c-star-sing-bdr);
+  background: var(--c-star-sing-bg);
+  color: var(--c-star-sing-txt);
+}
+
+.star-class-badge[data-class="singularity"] .star-class-dot {
+  background: var(--c-star-sing-dot);
+}
+
+.star-class-hint {
+  margin: 0;
+  min-height: 36px;
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.star-mass-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 32px;
+  gap: 8px;
+}
+
+.star-mass-title-group {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.star-mass-readout {
+  color: var(--c-accent);
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
+.star-reset-btn {
+  position: relative;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  font-size: 12px;
+  color: var(--c-ink-1);
+}
+
+.star-reset-btn[aria-disabled="true"] {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.star-reset-btn[aria-disabled="true"]:hover {
+  background: transparent;
+}
+
+@media (max-width: 1151.98px), (max-height: 639.98px), (pointer: coarse) {
+  .star-reset-btn::after {
+    content: "";
+    position: absolute;
+    inset: -6px -4px;
+  }
+}
+
+.star-range-wrap {
+  position: relative;
+}
+
+.star-range-wrap .ui-range {
+  position: relative;
+  z-index: 1;
+}
+
+.star-mass-notch {
+  position: absolute;
+  top: 50%;
+  left: calc(8px + (100% - 16px) * 0.285714);
+  width: 1px;
+  height: 10px;
+  transform: translate(-50%, -50%);
+  background: var(--c-accent);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.star-mass-stops {
+  position: relative;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: -4px;
+  min-height: 16px;
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
+.star-mass-stop-mid {
+  position: absolute;
+  left: calc(8px + (100% - 16px) * 0.285714);
+  transform: translateX(-50%);
+}
+
+.star-mass-stop-mid.is-default {
+  color: var(--c-accent);
+}
+
+.star-shooting-btn {
+  width: 100%;
+  justify-content: space-between;
+  padding: 0 12px;
+  box-shadow: inset 0 0 0 1px var(--c-star-ghost-border);
+  background: transparent;
+  color: var(--c-ink-1);
+}
+
+.star-shooting-btn-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.star-shooting-btn[aria-disabled="true"] {
+  color: var(--c-ink-2);
+  box-shadow: inset 0 0 0 1px var(--c-hairline);
+  opacity: 1;
+  cursor: default;
+}
+
+.star-shooting-btn[aria-disabled="true"]:hover {
+  background: transparent;
+}
+
+.keycap-hint {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--c-hairline);
+  color: var(--c-ink-2);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 600;
+}
+
 .inspector-title {
   flex: 1 1 auto;
   margin: 0;
@@ -1502,6 +1814,21 @@ body.has-dock-tooltip .whisper-slot:not(.is-interactive) {
   }
 
   .inspector-grabber-zone {
+    display: none;
+  }
+
+  .inspector[data-mode="star"] .inspector-body,
+  .inspector[data-mode="star"] .inspector-mode-group {
+    gap: 16px;
+  }
+
+  .keycap-hint {
+    display: inline-flex;
+  }
+}
+
+@media (pointer: coarse) {
+  .keycap-hint {
     display: none;
   }
 }
@@ -2048,6 +2375,82 @@ body.has-dock-tooltip .whisper-slot:not(.is-interactive) {
 .share-fallback-actions {
   display: flex;
   justify-content: flex-end;
+}
+
+/* Keyboard & Sky Guide Modal (? shortcut — UX_SPEC_V1_2 §3.3) */
+.dialog-panel.dialog-help {
+  width: calc(100vw - 32px);
+  max-width: 480px;
+  gap: 16px;
+}
+
+.help-dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 40px;
+}
+
+.help-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.help-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.help-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 28px;
+}
+
+.help-key {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--c-plaque);
+  border: 1px solid var(--c-hairline);
+  color: var(--c-ink-1);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.help-desc {
+  color: var(--c-ink-2);
+  text-align: right;
+}
+
+.help-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 4px;
+}
+
+@media (max-width: 420px) {
+  .help-row {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+
+  .help-desc {
+    text-align: left;
+  }
 }
 
 /* Drop Overlay (S19) */

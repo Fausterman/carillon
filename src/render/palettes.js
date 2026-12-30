@@ -141,6 +141,34 @@ function token(hex) {
   });
 }
 
+function clamp01(x) {
+  return x <= 0 ? 0 : x >= 1 ? 1 : x;
+}
+
+function smoothstepRange(e0, e1, x) {
+  const t = clamp01((x - e0) / (e1 - e0));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Blend two hex strings in sRGB space and return a 6-digit uppercase hex string.
+ * @param {string} hexA
+ * @param {string} hexB
+ * @param {number} t
+ * @returns {string}
+ */
+export function mixHex(hexA, hexB, t) {
+  const u = clamp01(t);
+  if (u <= 0) return hexA;
+  if (u >= 1) return hexB;
+  const [r1, g1, b1] = hexToRgb255(hexA);
+  const [r2, g2, b2] = hexToRgb255(hexB);
+  const r = Math.round(r1 + (r2 - r1) * u);
+  const g = Math.round(g1 + (g2 - g1) * u);
+  const b = Math.round(b1 + (b2 - b1) * u);
+  return `#${((1 << 24) | (r << 16) | (g << 8) | b).toString(16).slice(1).toUpperCase()}`;
+}
+
 export const MIDNIGHT_PALETTE = Object.freeze({
   id: "midnight",
   skyCenter: token("#0F1729"),
@@ -413,6 +441,221 @@ export const PALETTES = Object.freeze({
 });
 
 /**
+ * CARILLON v1.2 — Continuous 4-Class Stellar Spectrum Palettes (UX_SPEC_V1_2.md §2.3).
+ * At starMassScale === 1.00, Golden Sun equals MIDNIGHT_PALETTE.sunA/B and DAYLIGHT_PALETTE.sunA/B verbatim.
+ * Zero #8C6422 text/collars/rings in Daylight Singularity (uses #6E4D16 bronze collar >= 5.43:1).
+ */
+export const STELLAR_SPECTRUM_PALETTES = Object.freeze({
+  midnight: Object.freeze({
+    amber_dwarf: Object.freeze({
+      limb: token("#7A2812"),
+      mid: token("#D46B34"),
+      core: token("#FFDFBA"),
+      flare: token("#C85224"),
+      corona1: token("#F4A968"),
+      corona2: token("#A84C22"),
+      corona3: token("#4D2212")
+    }),
+    golden_sun: MIDNIGHT_PALETTE.sunA,
+    blue_giant: Object.freeze({
+      limb: token("#3B74C4"),
+      mid: token("#A4CEFA"),
+      core: token("#F4F9FF"),
+      flare: token("#68A8F2"),
+      corona1: token("#CBE4FF"),
+      corona2: token("#4A82CC"),
+      corona3: token("#1C3462")
+    }),
+    singularity: Object.freeze({
+      limb: token("#03050A"),
+      mid: token("#060912"),
+      core: token("#03050A"),
+      photonCore: token("#FFF6DC"),
+      photonRim: token("#F4C872"),
+      accretion: token("#C88248"),
+      outerVeil: token("#3B2944")
+    })
+  }),
+  daylight: Object.freeze({
+    amber_dwarf: Object.freeze({
+      limb: token("#75381A"),
+      body: token("#B56134"),
+      spec: token("#E6B38A"),
+      collar: token("#3D2316"),
+      wash: token("#D48E5E"),
+      rayEven: token("#8C4B24"),
+      raySpine: token("#683416"),
+      rayOdd: token("#B8713E")
+    }),
+    golden_sun: DAYLIGHT_PALETTE.sunA,
+    blue_giant: Object.freeze({
+      limb: token("#2A4D7C"),
+      body: token("#5B86B8"),
+      spec: token("#DCEAF7"),
+      collar: token("#1E2E44"),
+      wash: token("#8CB1D9"),
+      rayEven: token("#3A5E8A"),
+      raySpine: token("#243F63"),
+      rayOdd: token("#6E95C2")
+    }),
+    singularity: Object.freeze({
+      limb: token("#161311"),
+      body: token("#1E1A16"),
+      spec: token("#2B2520"),
+      collar: token("#6E4D16"),
+      photonCore: token("#FFF6DC"),
+      photonRim: token("#C9922E"),
+      arcPrimary: token("#6E4D16"),
+      arcSpine: token("#3D2E1B"),
+      arcWash: token("#DFB468")
+    })
+  })
+});
+
+/**
+ * CARILLON v1.2 — Musical Shooting Star & Ring-Pluck Glint Palettes (UX_SPEC_V1_2.md §4.1).
+ * Daylight uses deep Prussian indigo #2E4D76 (7.51:1 on parchment — never white-on-parchment!).
+ */
+export const SHOOTING_STAR_PALETTES = Object.freeze({
+  midnight: Object.freeze({
+    headCore: token("#FFFFFF"),
+    headFlare: token("#FFF7E2"),
+    headHalo: token("#CBE0FF"),
+    tailHead: token("#FFF7E2"),
+    tailMid: token("#D6E6FF"),
+    tailFar: token("#8FB4E8"),
+    pluckStar: token("#FFF7E2"),
+    pluckHalo: token("#CBE0FF"),
+    pluckRing: token("#D6E6FF"),
+    launchRing: token("#D6E6FF")
+  }),
+  daylight: Object.freeze({
+    headCore: token("#F7F1E2"),
+    headFlare: token("#2E4D76"),
+    headHalo: token("#C9922E"),
+    tailHead: token("#2E4D76"),
+    tailMid: token("#4A709E"),
+    tailFar: token("#8CA6C4"),
+    pluckStar: token("#2E4D76"),
+    pluckCore: token("#C9922E"),
+    pluckRing: token("#3A5E8A"),
+    launchRing: token("#2E4D76")
+  })
+});
+
+/**
+ * Evaluate continuous 4-class Stellar Spectrum weights & visual scale multipliers (UX_SPEC_V1_2.md §2.1-2.2).
+ * Identity guarantee (V12-3): at starMassScale === 1.00, dwarfT === 0, giantT === 0,
+ * collapseT === 0, singDepth === 0, radScale === 1, coronaScale === 1, rayScale === 1.
+ * @param {number} [starMassScale=1.0]
+ */
+export function evalStellarSpectrum(starMassScale = 1.0) {
+  const s = Number.isFinite(starMassScale) ? Math.max(0.40, Math.min(2.50, starMassScale)) : 1.0;
+  const dwarfT = s < 1.0 ? smoothstepRange(1.0, 0.4, s) : 0.0;
+  const giantT = s > 1.0 ? smoothstepRange(1.0, 1.75, s) : 0.0;
+  const collapseT = smoothstepRange(1.88, 2.04, s);
+  const singDepth = smoothstepRange(2.0, 2.5, s);
+
+  const stellarClass =
+    s < 0.75
+      ? "amber_dwarf"
+      : s < 1.35
+        ? "golden_sun"
+        : s < 2.0
+          ? "blue_giant"
+          : "singularity";
+
+  let radScale;
+  let coronaScale;
+  let rayScale;
+  if (s < 1.0) {
+    radScale = 1.0 + (0.82 - 1.0) * dwarfT;
+    coronaScale = 1.0 + (0.72 - 1.0) * dwarfT;
+    rayScale = 1.0 + (0.82 - 1.0) * dwarfT;
+  } else {
+    const giantR = 1.0 + (1.16 - 1.0) * giantT;
+    const singR = 0.88 + (0.82 - 0.88) * singDepth;
+    radScale = giantR + (singR - giantR) * collapseT;
+
+    const giantC = 1.0 + (1.22 - 1.0) * giantT;
+    coronaScale = giantC + (0.94 - giantC) * collapseT;
+
+    rayScale = 1.0 + (1.12 - 1.0) * giantT;
+  }
+
+  return {
+    scale: s,
+    stellarClass,
+    dwarfT,
+    giantT,
+    collapseT,
+    singDepth,
+    radScale,
+    coronaScale,
+    rayScale
+  };
+}
+
+/**
+ * Resolve blended stellar palette hexes for Canvas 2D & Postcard parity (exact v1.1.3 identity at 1.00×).
+ * @param {"midnight"|"daylight"} themeId
+ * @param {number} [starVariant=0]
+ * @param {number} [starMassScale=1.0]
+ */
+export function getStellarColors(themeId, starVariant = 0, starMassScale = 1.0) {
+  const spec = evalStellarSpectrum(starMassScale);
+  const isDaylight = themeId === "daylight";
+  const baseSun = isDaylight
+    ? (starVariant === 1 ? DAYLIGHT_PALETTE.sunB : DAYLIGHT_PALETTE.sunA)
+    : (starVariant === 1 ? MIDNIGHT_PALETTE.sunB : MIDNIGHT_PALETTE.sunA);
+
+  if (!isDaylight) {
+    const dw = STELLAR_SPECTRUM_PALETTES.midnight.amber_dwarf;
+    const bg = STELLAR_SPECTRUM_PALETTES.midnight.blue_giant;
+    const sg = STELLAR_SPECTRUM_PALETTES.midnight.singularity;
+    const blend = (k) => {
+      let c = baseSun[k].hex;
+      if (spec.dwarfT > 0) c = mixHex(c, dw[k].hex, spec.dwarfT);
+      if (spec.giantT > 0) c = mixHex(c, bg[k].hex, spec.giantT);
+      return c;
+    };
+    return {
+      spec,
+      limb: blend("limb"),
+      mid: blend("mid"),
+      core: blend("core"),
+      flare: blend("flare"),
+      corona1: blend("corona1"),
+      corona2: blend("corona2"),
+      corona3: blend("corona3"),
+      singularity: sg
+    };
+  }
+
+  const dw = STELLAR_SPECTRUM_PALETTES.daylight.amber_dwarf;
+  const bg = STELLAR_SPECTRUM_PALETTES.daylight.blue_giant;
+  const sg = STELLAR_SPECTRUM_PALETTES.daylight.singularity;
+  const blend = (k) => {
+    let c = baseSun[k].hex;
+    if (spec.dwarfT > 0) c = mixHex(c, dw[k].hex, spec.dwarfT);
+    if (spec.giantT > 0) c = mixHex(c, bg[k].hex, spec.giantT);
+    return c;
+  };
+  return {
+    spec,
+    limb: blend("limb"),
+    body: blend("body"),
+    specColor: blend("spec"),
+    collar: blend("collar"),
+    wash: blend("wash"),
+    rayEven: blend("rayEven"),
+    raySpine: blend("raySpine"),
+    rayOdd: blend("rayOdd"),
+    singularity: sg
+  };
+}
+
+/**
  * Exact Postcard Plate color tokens (UX_SPEC §13.1 & §13.2, DECLO R2).
  * Notice: in Daylight, ALL text tokens (title, epigraph, data, signature) and frame rules
  * use #1E1A16 / #5A4F43 / #6E4D16 (>= 6.01:1 on #EBE3D2 matte).
@@ -477,19 +720,23 @@ export function getMiniSkyScale(skyRadiusCss) {
 }
 
 /**
- * Compute visual photosphere radius in CSS px for a central star (SHADER_ART_DIRECTION §4.3.1).
+ * Compute visual photosphere radius in CSS px for a central star (SHADER_ART_DIRECTION §4.3.1,
+ * extended in v1.2 per UX_SPEC_V1_2.md §2.2; default starMassScale = 1.0 preserves exact v1.1.3 values).
  * @param {number} skyRadiusCss
- * @param {number} starCount
- * @param {number} starVariant 0 = primary, 1 = companion
+ * @param {number} [starCount=1]
+ * @param {number} [starVariant=0] 0 = primary, 1 = companion
+ * @param {number} [starMassScale=1.0]
  * @returns {number}
  */
-export function getStarRadiusCss(skyRadiusCss, starCount = 1, starVariant = 0) {
+export function getStarRadiusCss(skyRadiusCss, starCount = 1, starVariant = 0, starMassScale = 1.0) {
   const miniScale = getMiniSkyScale(skyRadiusCss);
   const base = Math.max(18.0, Math.min(30.0, skyRadiusCss * 0.072)) * miniScale;
-  if (starCount >= 2) {
-    return starVariant === 1 ? base * 0.62 : base * 0.74;
+  const baseForCount =
+    starCount >= 2 ? (starVariant === 1 ? base * 0.62 : base * 0.74) : base;
+  if (starMassScale === 1.0 || !Number.isFinite(starMassScale)) {
+    return baseForCount;
   }
-  return base;
+  return baseForCount * evalStellarSpectrum(starMassScale).radScale;
 }
 
 const ARCHETYPE_RADIUS_SCALE = Object.freeze([1.0, 1.24, 1.10, 0.86, 1.0]);

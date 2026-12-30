@@ -134,10 +134,49 @@ export function resolvePointerTarget(point, ctx = {}) {
   return "sky";
 }
 
+/**
+ * Pure double-tap empty sky classifier (UX_SPEC_V1_2 §4.2, TC-12.4.3):
+ * Returns true iff two rapid stationary taps on empty sky share pointerType
+ * within time & distance slop (<= 320ms / <= 24px mouse; <= 360ms / <= 40px touch).
+ */
+export function classifySkyDoubleTap(lastTap, currTap) {
+  if (!lastTap || !currTap) return false;
+  if (lastTap.pointerType !== currTap.pointerType) return false;
+  if (!Number.isFinite(lastTap.timeMs) || !Number.isFinite(currTap.timeMs)) return false;
+  const dt = currTap.timeMs - lastTap.timeMs;
+  const winMs = currTap.pointerType === "touch" ? 360 : 320;
+  if (dt < 0 || dt > winMs) return false;
+  const maxPx = currTap.pointerType === "touch" ? 40 : 24;
+  return Math.hypot(currTap.x - lastTap.x, currTap.y - lastTap.y) <= maxPx;
+}
+
+/**
+ * Pure global keyboard shortcut hygiene guard (UX_SPEC §7.4, TC-12.4.4, M-V12-12):
+ * Returns true when global shortcuts (like W) MUST be ignored.
+ */
+export function shouldIgnoreGlobalShortcut(target, opts = {}) {
+  if (opts.cardVeilOpen || opts.modalOpen) return true;
+  if (opts.metaKey || opts.ctrlKey || opts.altKey) return true;
+  if (opts.repeat) return true;
+  const tag = target && target.tagName ? String(target.tagName).toUpperCase() : "";
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(target && target.isContentEditable)) {
+    return true;
+  }
+  if (
+    target &&
+    typeof target.closest === "function" &&
+    target.closest('[role="slider"], [role="listbox"], [role="radiogroup"], [role="menu"], [role="dialog"]')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function createInputController({
   canvas,
   slingBadgeEl,
   armHandleEl = null,
+  starFocusEl = null,
   tooltip = null,
   slingVelocityGain,
   maxBodies,
@@ -146,8 +185,14 @@ export function createInputController({
   getAudioState,
   isContemplating,
   isCardVeilOpen = () => false,
+  isInspectorOpen = () => false,
+  isModalOpen = () => false,
+  isHelpOpen = () => false,
+  isPopoverOrSheetOpen = () => false,
   onUnlockAudio,
   onSelectWorld,
+  onSelectStar = null,
+  onDoubleTapSky = null,
   onClearSelection,
   onHoverWorld,
   onSkyFull,
@@ -189,6 +234,11 @@ export function createInputController({
   let primaryPointerId = null;
   let primaryPointerType = "mouse";
   let pressedWorldId = null;
+  let pressedStarId = null;
+  let starDownCss = null;
+  let hadOverlayOnSkyDown = false;
+  let skyWasFullOnDown = false;
+  let lastSkyTap = null; // { timeMs, x, y, pointerType }
   let originCss = null;
   let originWorld = null;
   let currentPointerWorld = null;
@@ -386,6 +436,10 @@ export function createInputController({
     mode = "IDLE";
     primaryPointerId = null;
     pressedWorldId = null;
+    pressedStarId = null;
+    starDownCss = null;
+    hadOverlayOnSkyDown = false;
+    skyWasFullOnDown = false;
     originCss = null;
     originWorld = null;
     currentPointerWorld = null;
@@ -551,6 +605,17 @@ export function createInputController({
     };
   }
 
+  // ── Transparent Keyboard Star Focus Proxy Events (UX_SPEC_V1_2 §3.4) ──────
+  if (starFocusEl) {
+    if (tooltip) {
+      tooltip.attach(starFocusEl, () => getCopy("star.target.tip"));
+    }
+    starFocusEl.addEventListener("click", () => {
+      if (isCardVeilOpen() || isContemplating()) return;
+      if (onSelectStar) onSelectStar(null, true);
+    });
+  }
+
   // ── Attach Transparent DOM Arm B Handle Events (UX_SPEC_V1_1 §4.2–§4.3) ───
   if (armHandleEl) {
     if (tooltip) {
@@ -657,10 +722,12 @@ export function createInputController({
 
     // 2nd pointer down cancels any active interaction (including arm drag, PRESS_WORLD, PRESS_STAR, SLING — CRB-05)
     if (armDragging) {
+      lastSkyTap = null;
       finishArmDrag(true);
       return;
     }
     if (activePointers.size >= 1) {
+      lastSkyTap = null;
       activePointers.add(e.pointerId);
       resetToIdle(true);
       return;
@@ -695,6 +762,7 @@ export function createInputController({
       contemplating: isContemplating()
     });
     if (resolvedTarget === "arm_handle") {
+      lastSkyTap = null;
       return;
     }
 
@@ -705,8 +773,9 @@ export function createInputController({
       // ignore
     }
 
-    // Rule SB-03a: if audio is locked, consume first tap to unlock ONLY
+    // Rule SB-03a: if audio is locked, consume first tap to unlock ONLY (never arm double-tap!)
     if (getAudioState() === "locked") {
+      lastSkyTap = null;
       onUnlockAudio();
       return;
     }
@@ -715,29 +784,29 @@ export function createInputController({
     primaryPointerType = e.pointerType || "mouse";
 
     if (resolvedTarget === "world" && preHit && preHit.bodyId) {
+      lastSkyTap = null;
       mode = "PRESS_WORLD";
       pressedWorldId = preHit.bodyId;
       return;
     }
 
     if (resolvedTarget === "star") {
+      lastSkyTap = null;
       mode = "PRESS_STAR";
+      pressedStarId = preHit && preHit.bodyId ? preHit.bodyId : null;
+      starDownCss = { x: p.x, y: p.y };
       return;
     }
 
-    if (snapshot.bodyCount >= maxBodies) {
-      onSkyFull();
-      primaryPointerId = null;
-      return;
-    }
-
+    hadOverlayOnSkyDown = Boolean(isInspectorOpen() || isPopoverOrSheetOpen() || isModalOpen());
+    skyWasFullOnDown = snapshot.bodyCount >= maxBodies;
     mode = "PRESS_SKY";
     originCss = { x: p.x, y: p.y };
     originWorld = renderer.screenToWorld(p.x, p.y);
     currentPointerWorld = originWorld;
     currentVelWorld = { x: 0, y: 0 };
     currentPreview = null;
-    if (onBeginSling) onBeginSling();
+    if (!skyWasFullOnDown && onBeginSling) onBeginSling();
   });
 
   canvas.addEventListener("pointermove", (e) => {
@@ -761,7 +830,7 @@ export function createInputController({
           snapshot.renderPositions,
           performance.now()
         );
-        const hoveredId = hit && hit.bodyId && !hit.isStar && !isContemplating() ? hit.bodyId : null;
+        const hoveredId = hit && hit.bodyId && !isContemplating() ? hit.bodyId : null;
         canvas.dataset.cursor = hoveredId ? "pointer" : "crosshair";
         if (onHoverWorld) onHoverWorld(hoveredId);
       }
@@ -778,6 +847,12 @@ export function createInputController({
     if (mode === "PRESS_SKY") {
       const threshold = primaryPointerType === "touch" ? 10 : 6;
       if (distCss < threshold) return;
+      lastSkyTap = null; // 0ms slingshot delay; drag immediately cancels double-tap!
+      if (skyWasFullOnDown) {
+        onSkyFull();
+        resetToIdle(false);
+        return;
+      }
       mode = "SLING";
       canvas.dataset.cursor = "grabbing";
       if (onHoverWorld) onHoverWorld(null);
@@ -824,17 +899,51 @@ export function createInputController({
     if (e.pointerId !== primaryPointerId) return;
 
     const finishedMode = mode;
+    const finishedPointerType = primaryPointerType;
     const worldId = pressedWorldId;
+    const starId = pressedStarId;
+    const downStar = starDownCss;
+    const hadOverlay = hadOverlayOnSkyDown;
     const launchOrigin = originWorld;
     const launchVel = currentVelWorld;
+    const pUp = eventToCanvasCss(e);
 
     resetToIdle(true);
 
     if (finishedMode === "PRESS_WORLD" && worldId) {
+      lastSkyTap = null;
       onSelectWorld(worldId, false);
-    } else if (finishedMode === "PRESS_STAR" || finishedMode === "PRESS_SKY") {
-      onClearSelection();
+    } else if (finishedMode === "PRESS_STAR") {
+      lastSkyTap = null;
+      const starSlop = finishedPointerType === "touch" ? 10 : 6;
+      if (!isContemplating() && downStar && Math.hypot(pUp.x - downStar.x, pUp.y - downStar.y) < starSlop) {
+        if (onSelectStar) onSelectStar(starId, false);
+      } else {
+        onClearSelection();
+      }
+    } else if (finishedMode === "PRESS_SKY") {
+      if (hadOverlay) {
+        lastSkyTap = null;
+        onClearSelection();
+      } else {
+        const currTap = {
+          timeMs: performance.now(),
+          x: pUp.x,
+          y: pUp.y,
+          pointerType: finishedPointerType
+        };
+        if (classifySkyDoubleTap(lastSkyTap, currTap)) {
+          lastSkyTap = null; // Prevent triple-tap double-fire
+          if (onDoubleTapSky) {
+            onDoubleTapSky(getRenderer().screenToWorld(pUp.x, pUp.y));
+          }
+        } else {
+          lastSkyTap = currTap;
+          onClearSelection();
+        }
+      }
     } else if (finishedMode === "SLING" && launchOrigin && launchVel) {
+      lastSkyTap = null;
       onLaunchBody(launchOrigin, launchVel);
     }
   });
@@ -866,17 +975,6 @@ export function createInputController({
     if (e.metaKey || e.ctrlKey || e.altKey) return;
 
     const target = e.target;
-    const tag = target && target.tagName ? target.tagName.toUpperCase() : "";
-    const inEditable =
-      tag === "INPUT" ||
-      tag === "TEXTAREA" ||
-      tag === "SELECT" ||
-      Boolean(target && target.isContentEditable);
-    const inInteractiveRole = Boolean(
-      target &&
-        typeof target.closest === "function" &&
-        target.closest('[role="slider"], [role="listbox"], [role="radiogroup"], [role="menu"], [role="dialog"]')
-    );
 
     // Escape always peels strictly 1 layer (handle drag -> sling -> tooltip -> dialog/popover -> inspector -> contemplation)
     if (e.key === "Escape") {
@@ -895,8 +993,19 @@ export function createInputController({
       return;
     }
 
-    // 2. Ignore global shortcuts inside inputs or complex widgets
-    if (inEditable || inInteractiveRole) return;
+    // 2. Ignore global shortcuts inside inputs or complex widgets via single shared guard (M-V12-12)
+    if (
+      shouldIgnoreGlobalShortcut(target, {
+        cardVeilOpen: isCardVeilOpen(),
+        modalOpen: false,
+        metaKey: e.metaKey,
+        ctrlKey: e.ctrlKey,
+        altKey: e.altKey,
+        repeat: false
+      })
+    ) {
+      return;
+    }
 
     // 3. Ignore Space & Enter on native interactive controls (zero double-fire!)
     if (e.key === " " || e.key === "Enter") {
@@ -947,6 +1056,27 @@ export function createInputController({
     // 6. Ignore key repeat for every toggle / discrete action
     if (e.repeat) return;
 
+    // Help / Sky Guide modal (? shortcut — toggles cleanly even when Help is already open)
+    if (k === "?" && (!isModalOpen() || isHelpOpen())) {
+      e.preventDefault();
+      onShortcut("toggle_help");
+      return;
+    }
+
+    // Never fire global sky shortcuts while a modal dialog (Postcard, Help, Share) is open (TC-12.4.4, M-V12-12)
+    if (
+      shouldIgnoreGlobalShortcut(target, {
+        cardVeilOpen: isCardVeilOpen(),
+        modalOpen: isModalOpen(),
+        metaKey: e.metaKey,
+        ctrlKey: e.ctrlKey,
+        altKey: e.altKey,
+        repeat: e.repeat
+      })
+    ) {
+      return;
+    }
+
     if (k === " ") {
       e.preventDefault();
       onShortcut("play_pause");
@@ -980,6 +1110,9 @@ export function createInputController({
     } else if (lower === "e") {
       e.preventDefault();
       onShortcut("toggle_second_arm");
+    } else if (lower === "w") {
+      e.preventDefault();
+      onShortcut("launch_shooting_star");
     }
   });
 

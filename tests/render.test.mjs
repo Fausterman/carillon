@@ -31,11 +31,15 @@ import {
   MIDNIGHT_PALETTE,
   PALETTES,
   POSTCARD_PALETTES,
+  SHOOTING_STAR_PALETTES,
+  STELLAR_SPECTRUM_PALETTES,
   computeDefaultHarmonicRings,
   contrastRatio,
+  evalStellarSpectrum,
   getBodyRadiusCss,
   getMiniSkyScale,
   getStarRadiusCss,
+  getStellarColors,
   hexToVec3
 } from "../src/render/palettes.js";
 import {
@@ -1548,4 +1552,348 @@ test("v1.1 postcard: Arm B rest print, postcard.arm stacking, dedication replace
   assert.ok(hostileDed);
   assert.equal(hostileDed.text, "For Marie <3", "BiDi/ZW/control/lone-surrogate stripped and whitespace collapsed cleanly");
   assert.equal(hostileDed.text.isWellFormed(), true);
+});
+
+// ---------------------------------------------------------------------------
+// 9. CARILLON v1.2 — Living Star Spectrum, Star Hit-Test Floor & Shooting Star
+// ---------------------------------------------------------------------------
+
+test("v1.2 stellar spectrum: evalStellarSpectrum(1.0) exact zero weights, 4 classes, scaling & WCAG 2.2 AA contrast", () => {
+  // Exact 1.00x Golden Sun identity (V12-3)
+  const s1 = evalStellarSpectrum(1.0);
+  assert.equal(s1.scale, 1.0);
+  assert.equal(s1.stellarClass, "golden_sun");
+  assert.equal(s1.dwarfT, 0);
+  assert.equal(s1.giantT, 0);
+  assert.equal(s1.collapseT, 0);
+  assert.equal(s1.singDepth, 0);
+  assert.equal(s1.radScale, 1.0);
+  assert.equal(s1.coronaScale, 1.0);
+  assert.equal(s1.rayScale, 1.0);
+  assert.equal(getStarRadiusCss(357, 1, 0, 1.0), getStarRadiusCss(357, 1, 0));
+  assert.equal(getStellarColors("midnight", 0, 1.0).core, MIDNIGHT_PALETTE.sunA.core.hex);
+  assert.equal(getStellarColors("daylight", 0, 1.0).body, DAYLIGHT_PALETTE.sunA.body.hex);
+
+  // Discrete class boundaries (D-V12-3 / TC-12.1.2)
+  assert.equal(evalStellarSpectrum(0.40).stellarClass, "amber_dwarf");
+  assert.equal(evalStellarSpectrum(0.74).stellarClass, "amber_dwarf");
+  assert.equal(evalStellarSpectrum(0.75).stellarClass, "golden_sun");
+  assert.equal(evalStellarSpectrum(1.34).stellarClass, "golden_sun");
+  assert.equal(evalStellarSpectrum(1.35).stellarClass, "blue_giant");
+  assert.equal(evalStellarSpectrum(1.99).stellarClass, "blue_giant");
+  assert.equal(evalStellarSpectrum(2.00).stellarClass, "singularity");
+  assert.equal(evalStellarSpectrum(2.50).stellarClass, "singularity");
+
+  // Clamping & non-finite safety
+  assert.equal(evalStellarSpectrum(0.05).scale, 0.40);
+  assert.equal(evalStellarSpectrum(9.99).scale, 2.50);
+  assert.equal(evalStellarSpectrum(Number.NaN).scale, 1.0);
+
+  // Continuous curve endpoints & Schwarzschild contraction
+  const sDwarf = evalStellarSpectrum(0.40);
+  const sGiant = evalStellarSpectrum(1.75);
+  const sSing = evalStellarSpectrum(2.50);
+  assert.equal(sDwarf.dwarfT, 1.0);
+  assert.ok(Math.abs(sDwarf.radScale - 0.82) < 1e-9);
+  assert.ok(Math.abs(sDwarf.coronaScale - 0.72) < 1e-9);
+  assert.equal(sGiant.giantT, 1.0);
+  assert.equal(sGiant.collapseT, 0.0);
+  assert.ok(Math.abs(sGiant.radScale - 1.16) < 1e-9);
+  assert.equal(sSing.collapseT, 1.0);
+  assert.equal(sSing.singDepth, 1.0);
+  assert.ok(Math.abs(sSing.radScale - 0.82) < 1e-9);
+
+  const rDwarf = getStarRadiusCss(357, 1, 0, 0.40);
+  const rGold = getStarRadiusCss(357, 1, 0, 1.00);
+  const rGiant = getStarRadiusCss(357, 1, 0, 1.75);
+  const rSing = getStarRadiusCss(357, 1, 0, 2.30);
+  assert.ok(rDwarf < rGold && rGold < rGiant, "Radius grows Amber Dwarf < Golden Sun < Blue Giant");
+  assert.ok(rSing < rGiant, "Singularity contracts cleanly below Blue Giant");
+
+  // Singularity & Shooting Star WCAG 2.2 AA contrast verification (UX_SPEC_V1_2 §5, zero #8C6422!)
+  const mnSing = STELLAR_SPECTRUM_PALETTES.midnight.singularity;
+  const dlSing = STELLAR_SPECTRUM_PALETTES.daylight.singularity;
+  assert.ok(contrastRatio(mnSing.photonCore.hex, mnSing.core.hex) >= 18.0, "MN photon ring vs horizon >= 18:1");
+  assert.ok(contrastRatio(mnSing.photonRim.hex, "#0F1729") >= 11.0, "MN photon rim vs sky >= 11:1");
+  assert.ok(contrastRatio(dlSing.limb.hex, "#F4EFE4") >= 16.0, "DL Total Eclipse obsidian disc vs parchment >= 16:1");
+  assert.ok(contrastRatio(dlSing.collar.hex, "#E2D8C3") >= 5.4, "DL Singularity #6E4D16 collar >= 5.4:1");
+  assert.equal(dlSing.collar.hex, "#6E4D16");
+  assert.equal(dlSing.arcPrimary.hex, "#6E4D16");
+
+  // Daylight shooting star Prussian indigo contrast (never white-on-parchment!)
+  const dlSS = SHOOTING_STAR_PALETTES.daylight;
+  assert.equal(dlSS.headFlare.hex, "#2E4D76");
+  assert.ok(contrastRatio(dlSS.headFlare.hex, "#F4EFE4") >= 7.5, "DL shooting star head >= 7.5:1 on parchment");
+  assert.ok(contrastRatio(dlSS.headFlare.hex, "#E2D8C3") >= 6.0, "DL shooting star head >= 6.0:1 on corner");
+  for (const tok of [dlSing.collar.hex, dlSing.arcPrimary.hex, dlSS.headFlare.hex, dlSS.tailHead.hex, dlSS.pluckStar.hex]) {
+    assert.ok(!DAYLIGHT_TEXT_BANNED_HEXES.includes(tok.toUpperCase()), `Banned hex ${tok} must not appear in v1.2 Daylight`);
+  }
+});
+
+test("v1.2 camera star hit-testing: >= 22px star floor (44x44 target) on binary_hearth & 0.40x dwarf, world > star priority", () => {
+  // Compact mobile viewport where companion star at 0.40x Amber Dwarf has tiny visual rStarCss (~9 px)
+  const cam = createCamera({ cssW: 390, cssH: 844, dpr: 2 });
+  cam.setStarMassScale(0.40);
+  const binaryBodies = [
+    { id: "star-0", isStar: true, starVariant: 0, mass: 0.2, x: -0.35, y: 0 },
+    { id: "star-1", isStar: true, starVariant: 1, mass: 0.2, x: 0.35, y: 0 },
+    { id: "b-near", isStar: false, archetype: 0, mass: 0.0004, x: 0.72, y: 0 }
+  ];
+  const pos = new Float64Array([-0.35, 0, 0.35, 0, 0.72, 0]);
+  cam.recordFrame(binaryBodies, pos, 1000, 0.40);
+
+  const s1Screen = cam.worldToScreen(0.35, 0);
+  const rVisual = getStarRadiusCss(cam.getProjection().skyRadius, 2, 1, 0.40);
+  assert.ok(rVisual * 1.35 < 22, `Visual 1.35*r (${rVisual * 1.35}) is below 22px floor, proving floor activates`);
+
+  // Tap 21 CSS px above companion star (away from planet): hits star thanks to >= 22px floor!
+  const hitFloor = cam.hitTestSwept(s1Screen.x, s1Screen.y - 21, "touch", binaryBodies, pos, 1000);
+  assert.deepEqual(hitFloor, { bodyId: "star-1", isStar: true }, "Companion Amber Dwarf still hits at 21px (44x44 floor)");
+
+  // Tap 25 CSS px above companion star: cleanly misses
+  const missOutside = cam.hitTestSwept(s1Screen.x, s1Screen.y - 25, "touch", binaryBodies, pos, 1000);
+  assert.deepEqual(missOutside, { bodyId: null, isStar: false });
+
+  // Priority: planet overlapping star's 22px hit zone strictly beats the star (world > star)
+  const nearWorldScreen = cam.worldToScreen(0.72, 0);
+  assert.ok(Math.hypot(nearWorldScreen.x - s1Screen.x, nearWorldScreen.y - s1Screen.y) < 22, "Planet sits inside star hit radius");
+  const hitWorldFirst = cam.hitTestSwept(nearWorldScreen.x, nearWorldScreen.y, "mouse", binaryBodies, pos, 1000);
+  assert.deepEqual(hitWorldFirst, { bodyId: "b-near", isStar: false }, "Orbiting planet strictly takes priority over star");
+});
+
+test("v1.2 WebGL2, Canvas 2D & Postcard: 4-class stellar spectrum, Singularity parity, star reticles & 1.00x zero-drift", () => {
+  // Shader source verification: u_starMassScale declared, zero extensions, zero invalid descending smoothstep in evalStellarWeights
+  assert.ok(SHADER_SOURCES.STAR_CORONA_FRAG.includes("uniform float u_starMassScale;"));
+  assert.ok(SHADER_SOURCES.STAR_PHOTOSPHERE_FRAG.includes("uniform float u_starMassScale;"));
+  assert.ok(SHADER_SOURCES.TRAIL_RIBBON_FRAG.includes("uniform float u_isShootingStar;"));
+  assert.ok(SHADER_SOURCES.OVERLAY_SDF_FRAG.includes("u_mode == 7") && SHADER_SOURCES.OVERLAY_SDF_FRAG.includes("u_mode == 8"));
+  assert.equal(SHADER_SOURCES.STAR_CORONA_FRAG.includes("smoothstep(1.00, 0.40"), false, "GLSL ES 3.00 forbids descending smoothstep");
+
+  // 1. WebGL2 uploads u_starMassScale across all 4 stellar classes + renders star hover/selection reticles
+  const gl = createMockWebGL2Context();
+  const glCanvas = createMockCanvas2D(1440, 900, { webgl2: gl });
+  const rGl = createRenderer(glCanvas, {
+    theme: "midnight",
+    createOffscreenCanvas: (w, h) => createMockCanvas2D(w, h)
+  });
+
+  for (const scaleVal of [0.40, 1.00, 1.75, 2.30]) {
+    gl.clearRecordedUniforms();
+    rGl.render({
+      snapshot: createSampleSnapshot({ starMassScale: scaleVal }),
+      dtSec: 0.016,
+      elapsedSec: 1.0,
+      nowMs: 1000,
+      selectedBodyId: "star-0"
+    });
+    const massUploads = gl.getRecordedUniforms().filter((u) => u.name === "u_starMassScale").map((u) => u.value);
+    assert.ok(massUploads.length >= 2, `u_starMassScale uploaded to both corona & photosphere at ${scaleVal}x`);
+    assert.ok(massUploads.every((v) => Math.abs(v - scaleVal) < 1e-6));
+
+    // Verify star selection reticle radius = rStar + 10.0
+    const expectedStarReticle = getStarRadiusCss(rGl.getProjection().skyRadius, 1, 0, scaleVal) + 10.0;
+    const reticleRadii = gl.getRecordedUniforms().filter((u) => u.name === "u_ringRadiusCss").map((u) => u.value);
+    assert.ok(
+      reticleRadii.some((v) => Math.abs(v - expectedStarReticle) < 1e-4),
+      `Star selection reticle rendered at rStar + 10 (${expectedStarReticle}) for ${scaleVal}x`
+    );
+  }
+  rGl.dispose();
+
+  // 2. Postcard 1.00x exact draw-trace parity vs omitted starMassScale (V12-3 / TC-11.1.8)
+  for (const theme of ["midnight", "daylight"]) {
+    const cOmitted = createMockCanvas2D(10, 10, { charWidthPx: 10 });
+    const cExplicit1 = createMockCanvas2D(10, 10, { charWidthPx: 10 });
+    const meta = {
+      theme,
+      title: "Winter Solstice",
+      tuningLine: "Tuned in C Lydian",
+      dateLine: "Struck on 24 December 2026",
+      signature: "Composed in CARILLON"
+    };
+    renderPostcardPlate(cOmitted, createSampleSnapshot(), meta);
+    renderPostcardPlate(cExplicit1, createSampleSnapshot({ starMassScale: 1.0, shootingStars: [] }), meta);
+    assert.deepEqual(cExplicit1.ops, cOmitted.ops, `${theme}: 1.00x + empty shootingStars is byte-identical to v1.1.3`);
+  }
+
+  // 3. Postcard & Canvas 2D Singularity (2.30x) in Midnight & Daylight
+  const pcMnSing = createMockCanvas2D(10, 10);
+  renderPostcardPlate(pcMnSing, createSampleSnapshot({ starMassScale: 2.30 }), {
+    theme: "midnight",
+    title: "Singularity Plate",
+    tuningLine: "Tuned in C Lydian",
+    dateLine: "Struck on 29 December 2026",
+    signature: "Composed in CARILLON"
+  });
+  const mnHorizon = pcMnSing.ops.find(
+    (o) => o.op === "fillRect" && o.fillStyle && o.fillStyle.kind === "radial" && o.fillStyle.stops.some((st) => st[1].includes("3, 5, 10"))
+  );
+  const mnPhotonStroke = pcMnSing.ops.find(
+    (o) => o.op === "stroke" && typeof o.strokeStyle === "string" && o.strokeStyle.includes("255, 246, 220")
+  );
+  assert.ok(mnHorizon, "Midnight Singularity renders obsidian #03050A event horizon");
+  assert.ok(mnPhotonStroke, "Midnight Singularity renders blazing #FFF6DC photon ring");
+
+  const pcDlSing = createMockCanvas2D(10, 10);
+  renderPostcardPlate(pcDlSing, createSampleSnapshot({ starMassScale: 2.30 }), {
+    theme: "daylight",
+    title: "Total Eclipse",
+    tuningLine: "Tuned in C Lydian",
+    dateLine: "Struck on 29 December 2026",
+    signature: "Composed in CARILLON"
+  });
+  const dlEclipseDisc = pcDlSing.ops.find(
+    (o) => o.op === "fill" && o.fillStyle && o.fillStyle.kind === "radial" && o.fillStyle.stops.some((st) => st[1].includes("22, 19, 17"))
+  );
+  const dlBronzeCollar = pcDlSing.ops.find(
+    (o) => o.op === "stroke" && typeof o.strokeStyle === "string" && o.strokeStyle.includes("110, 77, 22") && o.lineWidth === 1.25
+  );
+  const dlAccretionArcs = pcDlSing.ops.filter(
+    (o) => o.op === "stroke" && typeof o.strokeStyle === "string" && o.strokeStyle.includes("110, 77, 22") && Math.abs(o.lineWidth - 0.85) < 1e-6
+  );
+  assert.ok(dlEclipseDisc, "Daylight Singularity renders velvety #161311 Total Eclipse disc");
+  assert.ok(dlBronzeCollar, "Daylight Singularity renders #6E4D16 engraved bronze collar");
+  assert.equal(dlAccretionArcs.length, 6, "Daylight Singularity renders 3 concentric broken accretion arc pairs (6 strokes)");
+  // Verify ZERO #8C6422 text in Daylight Singularity postcard
+  for (const t of pcDlSing.ops.filter((o) => o.op === "fillText")) {
+    assert.ok(!DAYLIGHT_TEXT_BANNED_HEXES.includes(String(t.fillStyle).toUpperCase()));
+  }
+
+  // 4. Reduced motion holds Singularity accretion arcs static across time
+  const cRm1 = createMockCanvas2D(1440, 900, { webgl2: null });
+  const rRm = createRenderer(cRm1, {
+    theme: "daylight",
+    reducedMotion: true,
+    forceCanvas2d: true,
+    createOffscreenCanvas: (w, h) => createMockCanvas2D(w, h)
+  });
+  const singSnap = createSampleSnapshot({ starMassScale: 2.30 });
+  cRm1.ops.length = 0;
+  rRm.render({ snapshot: singSnap, dtSec: 0.016, elapsedSec: 1.0, nowMs: 1000 });
+  const arcsT1 = cRm1.ops.filter((o) => o.op === "arc").map((o) => [o.r, o.s, o.e]);
+  cRm1.ops.length = 0;
+  rRm.render({ snapshot: singSnap, dtSec: 0.016, elapsedSec: 25.0, nowMs: 25000 });
+  const arcsT2 = cRm1.ops.filter((o) => o.op === "arc").map((o) => [o.r, o.s, o.e]);
+  assert.deepEqual(arcsT2, arcsT1, "Reduced motion keeps Singularity eclipse arcs completely static");
+  rRm.dispose();
+});
+
+test("v1.2 Musical Shooting Star & triggerShootingStarGlint: WebGL2, Canvas 2D, Postcard, decay & reducedMotion", () => {
+  const sampleShootingStars = [
+    {
+      id: "comet-1",
+      x: 1.1,
+      y: 0.65,
+      vx: 2.2,
+      vy: -0.9,
+      ageSec: 0.8,
+      maxLifeSec: 4.5,
+      fadeAlpha: 0.95,
+      trail: [
+        { x: -1.8, y: 1.9 },
+        { x: -1.2, y: 1.65 },
+        { x: -0.5, y: 1.35 },
+        { x: 0.2, y: 1.05 },
+        { x: 0.8, y: 0.78 }
+      ]
+    }
+  ];
+
+  // 1. WebGL2: shooting star ribbon (u_isShootingStar=1 -> reset 0), Mode 7 head, Mode 6+8 glint & launch cue
+  const gl = createMockWebGL2Context();
+  const glCanvas = createMockCanvas2D(1440, 900, { webgl2: gl });
+  const rGl = createRenderer(glCanvas, {
+    theme: "midnight",
+    createOffscreenCanvas: (w, h) => createMockCanvas2D(w, h)
+  });
+  assert.equal(typeof rGl.triggerShootingStarGlint, "function", "renderer exposes triggerShootingStarGlint()");
+  rGl.triggerShootingStarGlint(0.8, 0.78, 1000);
+  rGl.triggerShootingStarLaunchCue(-0.4, 0.5, 1000);
+
+  gl.clearRecordedUniforms();
+  rGl.render({
+    snapshot: createSampleSnapshot({ shootingStars: sampleShootingStars }),
+    dtSec: 0.05,
+    elapsedSec: 1.05,
+    nowMs: 1050
+  });
+  const uGl = gl.getRecordedUniforms();
+  const ssFlags = uGl.filter((u) => u.name === "u_isShootingStar").map((u) => u.value);
+  assert.ok(ssFlags.includes(1.0), "WebGL2 sets u_isShootingStar = 1.0 for shooting star ribbon");
+  assert.equal(ssFlags[ssFlags.length - 1], 0.0, "WebGL2 resets u_isShootingStar = 0.0 after shooting star pass");
+  const overlayModes = uGl.filter((u) => u.name === "u_mode").map((u) => u.value);
+  assert.ok(overlayModes.includes(7), "WebGL2 renders Mode 7 shooting star 4-pt starflare head");
+  assert.ok(overlayModes.includes(8), "WebGL2 renders Mode 8 pluck ring & launch cue");
+  assert.ok(overlayModes.includes(6), "WebGL2 renders Mode 6 45°-rotated pluck twinkle");
+
+  // Advance past 0.55 s glint & 0.26 s cue lifetime -> glints expire cleanly
+  for (let k = 0; k < 14; k += 1) {
+    rGl.render({
+      snapshot: createSampleSnapshot({ shootingStars: [] }),
+      dtSec: 0.05,
+      elapsedSec: 1.1 + k * 0.05,
+      nowMs: 1100 + k * 50
+    });
+  }
+  gl.clearRecordedUniforms();
+  rGl.render({ snapshot: createSampleSnapshot({ shootingStars: [] }), dtSec: 0.05, elapsedSec: 2.0, nowMs: 2000 });
+  const expiredModes = gl.getRecordedUniforms().filter((u) => u.name === "u_mode").map((u) => u.value);
+  assert.equal(expiredModes.includes(7), false);
+  assert.equal(expiredModes.includes(8), false);
+
+  // Reduced motion: glint renders calm stationary Mode 8 glow dot (ringRadiusCss === 0, zero Mode 6 flashing twinkle!)
+  rGl.setReducedMotion(true);
+  rGl.triggerShootingStarGlint(0.8, 0.78, 2100);
+  gl.clearRecordedUniforms();
+  rGl.render({ snapshot: createSampleSnapshot({ shootingStars: [] }), dtSec: 0.05, elapsedSec: 2.15, nowMs: 2150 });
+  const rmModes = gl.getRecordedUniforms().filter((u) => u.name === "u_mode").map((u) => u.value);
+  assert.ok(rmModes.includes(8), "Reduced motion renders calm Mode 8 stationary glow dot");
+  assert.equal(rmModes.includes(6), false, "Reduced motion suppresses animated Mode 6 twinkle");
+  rGl.dispose();
+
+  // 2. Canvas 2D Daylight: renders Prussian indigo #2E4D76 shooting star head & tail (never white-on-parchment!)
+  const c2d = createMockCanvas2D(1440, 900, { webgl2: null });
+  const r2d = createRenderer(c2d, {
+    theme: "daylight",
+    forceCanvas2d: true,
+    createOffscreenCanvas: (w, h) => createMockCanvas2D(w, h)
+  });
+  r2d.triggerShootingStarGlint(0.8, 0.78, 1000);
+  c2d.ops.length = 0;
+  r2d.render({
+    snapshot: createSampleSnapshot({ shootingStars: sampleShootingStars }),
+    dtSec: 0.05,
+    elapsedSec: 1.05,
+    nowMs: 1050
+  });
+  const indigoFlare = c2d.ops.find(
+    (o) => o.op === "fill" && typeof o.fillStyle === "string" && o.fillStyle.includes("46, 77, 118")
+  );
+  assert.ok(indigoFlare, "Daylight Canvas 2D renders Prussian indigo #2E4D76 (46,77,118) starflare head & pluck glint");
+
+  // clearTrails clears pending glints cleanly
+  r2d.clearTrails();
+  c2d.ops.length = 0;
+  r2d.render({ snapshot: createSampleSnapshot({ shootingStars: [] }), dtSec: 0.016, elapsedSec: 1.1, nowMs: 1100 });
+  const afterClearIndigo = c2d.ops.find(
+    (o) => o.op === "fill" && typeof o.fillStyle === "string" && o.fillStyle.includes("46, 77, 118")
+  );
+  assert.equal(afterClearIndigo, undefined, "clearTrails clears transient shooting-star glints");
+  r2d.dispose();
+
+  // 3. Postcard PNG (1600x1000) renders mid-flight shooting star inside skyRect cleanly in both themes
+  for (const theme of ["midnight", "daylight"]) {
+    const pcNoComet = createMockCanvas2D(10, 10);
+    const pcWithComet = createMockCanvas2D(10, 10);
+    const meta = {
+      theme,
+      title: "Wish Over Solstice",
+      tuningLine: "Tuned in C Lydian",
+      dateLine: "Struck on 29 December 2026",
+      signature: "Composed in CARILLON"
+    };
+    renderPostcardPlate(pcNoComet, createSampleSnapshot({ shootingStars: [] }), meta);
+    renderPostcardPlate(pcWithComet, createSampleSnapshot({ shootingStars: sampleShootingStars }), meta);
+    assert.ok(pcWithComet.ops.length > pcNoComet.ops.length + 10, `${theme} Postcard renders mid-flight shooting star ribbon + head`);
+  }
 });

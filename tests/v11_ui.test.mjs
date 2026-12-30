@@ -68,12 +68,13 @@ test("TC-11.5.5: copy.js matches MICROCOPY_CARILLON_V1_1.md §V1_1 verbatim (78 
   assert.equal(Object.isFrozen(ALL_STRINGS), true);
   assert.deepEqual(Object.keys(DERIVED_STRINGS), [], "DERIVED_STRINGS must remain empty");
 
-  // Zero key collisions with the 271 v1.0 keys -> exact 349 total
+  // Zero key collisions with the 271 v1.0 keys -> exact 349 v1.0+v1.1 keys (408 with v1.2)
   for (const k of actualKeys) {
     assert.equal(Object.hasOwn(STRINGS, k), false, `Key collision with v1.0 STRINGS: ${k}`);
     assert.equal(getCopy(k), expectedV11[k]);
   }
-  assert.equal(Object.keys(ALL_STRINGS).length, 349);
+  assert.equal(Object.keys(STRINGS).length + Object.keys(STRINGS_V1_1).length, 349);
+  assert.equal(Object.keys(ALL_STRINGS).length, 408);
 
   // Token formatting & Postcard copy meta v1.1
   assert.equal(formatCopy("postcard.arm", { degrees: 120 }), "Second line at 120\u00b0");

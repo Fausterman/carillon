@@ -22,6 +22,18 @@ import {
   ARM_RELEASE_WINDOW_DEG,
   ARM_B_GAIN,
   DEDICATION_MAX_CODEPOINTS,
+  STAR_MASS_MIN,
+  STAR_MASS_DEFAULT,
+  STAR_MASS_MAX,
+  STAR_MASS_STEP,
+  MAX_SHOOTING_STARS,
+  SHOOTING_STAR_MAX_LIFE_SEC,
+  SHOOTING_STAR_FADE_SEC,
+  SHOOTING_STAR_AMBIENT_GRACE_SEC,
+  SHOOTING_STAR_AMBIENT_MIN_SEC,
+  SHOOTING_STAR_AMBIENT_MAX_SEC,
+  EMPTY_SKY_PLUCK_RADII,
+  getStellarClass,
   createEngine,
   allocateSimState,
   stepSimulation,
@@ -51,7 +63,7 @@ import {
   detectClockworkUnwrappedCrossing,
 } from "../src/engine/meridian.js";
 import { getScaleNotes, getFigure8TriadDegree, classifyOrbitShape } from "../src/engine/notes.js";
-import { FIGURE8_SCALE_L, FIGURE8_LOBE_TIP_DIMLESS } from "../src/engine/constants.js";
+import { FIGURE8_SCALE_L, FIGURE8_LOBE_TIP_DIMLESS, VOICE_IDS } from "../src/engine/constants.js";
 
 function advanceBySimSec(engine, totalSimSec, frameDt = 0.05) {
   let elapsed = 0;
@@ -1976,4 +1988,497 @@ test("v1.1.3: Binary Hearth head-on planet-planet collision clears both companio
   assert.equal(plungeRes.events.mergedEvents[0].keptId, "star-0");
   assert.equal(stPlunge.count, 1);
   assert.equal(stPlunge.isStar[0], 1);
+});
+
+// =========================================================================
+// 11. CARILLON v1.2 — Living Star (TC-12.1.1..14) & Shooting Star (TC-12.2.1..11)
+// =========================================================================
+
+test("v1.2 TC-12.1.1..2 & T-1: Living Star constants, class edges & planet VOICE_IDS isolation", () => {
+  assert.equal(STAR_MASS_MIN, 0.40);
+  assert.equal(STAR_MASS_DEFAULT, 1.00);
+  assert.equal(STAR_MASS_MAX, 2.50);
+  assert.equal(STAR_MASS_STEP, 0.05);
+  assert.equal(MAX_SHOOTING_STARS, 2);
+  assert.equal(SHOOTING_STAR_MAX_LIFE_SEC, 4.5);
+  assert.equal(SHOOTING_STAR_FADE_SEC, 0.6);
+  assert.equal(SHOOTING_STAR_AMBIENT_GRACE_SEC, 18);
+  assert.equal(SHOOTING_STAR_AMBIENT_MIN_SEC, 55);
+  assert.equal(SHOOTING_STAR_AMBIENT_MAX_SEC, 85);
+  assert.deepEqual([...EMPTY_SKY_PLUCK_RADII], [1.1, 1.8, 2.5, 3.2]);
+
+  // Trap T-1: "stardust" must NEVER enter planet VOICE_IDS (v:2 packs voices in 2 bits!)
+  assert.equal(VOICE_IDS.length, 4);
+  assert.equal(VOICE_IDS.includes("stardust"), false);
+
+  for (const pid of ["winter_solstice", "keplers_chord", "binary_hearth", "open_sky"]) {
+    const e = createEngine({ presetId: pid });
+    const s = e.getSnapshot();
+    assert.equal(s.starMassScale, 1.0);
+    assert.equal(s.stellarClass, "golden_sun");
+    assert.equal(e.getStarMassScale(), 1.0);
+    assert.equal(e.getStellarClass(), "golden_sun");
+  }
+
+  // Exact class edges (kills M-V12-04)
+  assert.equal(getStellarClass(0.40), "amber_dwarf");
+  assert.equal(getStellarClass(0.74), "amber_dwarf");
+  assert.equal(getStellarClass(0.745), "amber_dwarf");
+  assert.equal(getStellarClass(0.75), "golden_sun");
+  assert.equal(getStellarClass(1.00), "golden_sun");
+  assert.equal(getStellarClass(1.34), "golden_sun");
+  assert.equal(getStellarClass(1.345), "golden_sun");
+  assert.equal(getStellarClass(1.35), "blue_giant");
+  assert.equal(getStellarClass(1.99), "blue_giant");
+  assert.equal(getStellarClass(1.995), "blue_giant");
+  assert.equal(getStellarClass(2.00), "singularity");
+  assert.equal(getStellarClass(2.50), "singularity");
+});
+
+test("v1.2 TC-12.1.3..4: Clockwork ω ∝ √M (zero jump, invariant pitch) & Gravity live eccentricity shift", () => {
+  // Clockwork (kills M-V12-01)
+  for (const pid of ["keplers_chord", "winter_solstice"]) {
+    const eng = createEngine({ presetId: pid });
+    eng.setPhysicsMode("clockwork", { instant: true });
+    const base = eng.getSnapshot();
+    const baseWorlds = base.bodies.filter((b) => !b.isStar);
+
+    for (const scale of [0.40, 1.00, 1.75, 2.50]) {
+      const res = eng.setStarMassScale(scale);
+      assert.equal(res.ok, true);
+      assert.equal(res.starMassScale, scale);
+      assert.equal(res.stellarClass, getStellarClass(scale));
+      const snap = eng.getSnapshot();
+      const worlds = snap.bodies.filter((b) => !b.isStar);
+      for (let i = 0; i < worlds.length; i += 1) {
+        const b0 = baseWorlds[i];
+        const b1 = worlds[i];
+        assert.ok(Math.hypot(b1.x - b0.x, b1.y - b0.y) < 1e-12, `${pid}@${scale} jumped pos`);
+        assert.ok(Math.abs(b1.semiMajorAxis - b0.semiMajorAxis) < 1e-9, `${pid}@${scale} shifted a`);
+        assert.equal(b1.noteIndex, b0.noteIndex, `${pid}@${scale} changed pitch`);
+        const omega0 = (2 * Math.PI) / b0.periodSec;
+        const omega1 = (2 * Math.PI) / b1.periodSec;
+        const expectedRatio = Math.sqrt((scale * 1.0 + b1.mass) / (1.0 + b1.mass));
+        assert.ok(
+          Math.abs(omega1 / omega0 - expectedRatio) < 1e-9,
+          `${pid}@${scale} omega ratio ${omega1 / omega0} vs ${expectedRatio}`,
+        );
+      }
+    }
+    // Switching Clockwork -> Gravity immediately afterward is smooth & finite
+    assert.equal(eng.setPhysicsMode("gravity", { instant: true }).ok, true);
+    const stepRes = eng.step(0.002, 100);
+    assert.equal(stepRes.watchdogRolledBack, false);
+    assert.ok(eng.getSnapshot().bodies.every((b) => Number.isFinite(b.x) && Number.isFinite(b.vx)));
+  }
+
+  // Gravity eccentricity shift
+  {
+    const gUp = createEngine({ presetId: "winter_solstice" });
+    gUp.setPhysicsMode("gravity");
+    const s0 = gUp.getSnapshot();
+    const w0 = s0.bodies.find((b) => b.id === "b-1");
+    assert.equal(gUp.setStarMassScale(2.50).ok, true);
+    const sUp = gUp.getSnapshot();
+    const wUp = sUp.bodies.find((b) => b.id === "b-1");
+    assert.ok(wUp.eccentricity > w0.eccentricity, `Expected e to rise on 2.50x: ${wUp.eccentricity} vs ${w0.eccentricity}`);
+    assert.ok(wUp.semiMajorAxis < w0.semiMajorAxis, `Expected a to shrink on 2.50x: ${wUp.semiMajorAxis} vs ${w0.semiMajorAxis}`);
+    const px = sUp.bodies.reduce((sum, b) => sum + b.mass * b.vx, 0);
+    const py = sUp.bodies.reduce((sum, b) => sum + b.mass * b.vy, 0);
+    assert.ok(Math.hypot(px, py) < 1e-12);
+    for (let k = 0; k < 500; k += 1) {
+      assert.equal(gUp.step(0.05, 100 + k * 50).watchdogRolledBack, false);
+    }
+
+    // Dropping M below 0.50 unbinds a circular orbit (real physics: v_circ^2 > v_esc^2 -> a < 0);
+    // verify 0.60x stays bound & blooms outward, and 0.40x remains completely finite & NaN-free.
+    const gBloom = createEngine({ presetId: "winter_solstice" });
+    gBloom.setPhysicsMode("gravity");
+    const a0 = gBloom.getSnapshot().bodies.find((b) => b.id === "b-1").semiMajorAxis;
+    assert.equal(gBloom.setStarMassScale(0.60).ok, true);
+    const aBloom = gBloom.getSnapshot().bodies.find((b) => b.id === "b-1").semiMajorAxis;
+    assert.ok(aBloom > a0, `Expected bound orbit to bloom on 0.60x: ${aBloom} vs ${a0}`);
+    for (let k = 0; k < 500; k += 1) {
+      assert.equal(gBloom.step(0.05, 100 + k * 50).watchdogRolledBack, false);
+    }
+
+    const gDown = createEngine({ presetId: "winter_solstice" });
+    gDown.setPhysicsMode("gravity");
+    assert.equal(gDown.setStarMassScale(0.40).ok, true);
+    for (let k = 0; k < 500; k += 1) {
+      assert.equal(gDown.step(0.05, 100 + k * 50).watchdogRolledBack, false);
+    }
+    assert.ok(gDown.getSnapshot().bodies.every((b) => Number.isFinite(b.x) && Number.isFinite(b.vx)));
+  }
+});
+
+test("v1.2 TC-12.1.5..10: binary_hearth scaling, rapid sweep, figure8 no-op, hostile inputs, undo & absorption", () => {
+  // binary_hearth scaling in both Gravity & Clockwork (kills M-V12-02)
+  for (const mode of ["gravity", "clockwork"]) {
+    for (const scale of [0.40, 1.00, 2.50]) {
+      const e = createEngine({ presetId: "binary_hearth" });
+      e.setPhysicsMode(mode, { instant: true });
+      const b0 = e.getSnapshot().stars;
+      const sep0 = Math.hypot(b0[1].x - b0[0].x, b0[1].y - b0[0].y);
+      const vRel0 = Math.hypot(b0[1].vx - b0[0].vx, b0[1].vy - b0[0].vy);
+      assert.equal(e.setStarMassScale(scale).ok, true);
+      const s1 = e.getSnapshot();
+      const b1 = s1.stars;
+      assert.ok(Math.abs(b1[0].mass - 0.50 * scale) < 1e-12);
+      assert.ok(Math.abs(b1[1].mass - 0.50 * scale) < 1e-12);
+      const sep1 = Math.hypot(b1[1].x - b1[0].x, b1[1].y - b1[0].y);
+      const vRel1 = Math.hypot(b1[1].vx - b1[0].vx, b1[1].vy - b1[0].vy);
+      assert.ok(Math.abs(sep1 - sep0) < 1e-12);
+      assert.ok(Math.abs(vRel1 / vRel0 - Math.sqrt(scale)) < 1e-9);
+      const px = s1.bodies.reduce((sum, b) => sum + b.mass * b.vx, 0);
+      const py = s1.bodies.reduce((sum, b) => sum + b.mass * b.vy, 0);
+      assert.ok(Math.hypot(px, py) < 1e-12);
+      for (let k = 0; k < 600; k += 1) {
+        e.step(0.05, 100 + k * 50);
+        const stNow = e.getSnapshot().stars;
+        const d = Math.hypot(stNow[1].x - stNow[0].x, stNow[1].y - stNow[0].y);
+        assert.ok(d >= 0.40 && d <= 1.20, `binary ${mode}@${scale} drifted sep=${d} at k=${k}`);
+      }
+    }
+  }
+
+  // Rapid 50-step sweep round-trip drift check
+  {
+    const e = createEngine({ presetId: "binary_hearth" });
+    const nom = e.getSnapshot().stars;
+    const nomSep = Math.hypot(nom[1].x - nom[0].x, nom[1].y - nom[0].y);
+    const nomV = Math.hypot(nom[1].vx - nom[0].vx, nom[1].vy - nom[0].vy);
+    for (let s = 100; s >= 40; s -= 5) e.setStarMassScale(s / 100);
+    for (let s = 45; s <= 250; s += 5) e.setStarMassScale(s / 100);
+    for (let s = 245; s >= 100; s -= 5) e.setStarMassScale(s / 100);
+    const end = e.getSnapshot();
+    assert.ok(Math.abs(end.stars[0].mass - 0.50) < 1e-12);
+    assert.ok(Math.abs(end.stars[1].mass - 0.50) < 1e-12);
+    assert.ok(Math.abs(Math.hypot(end.stars[1].x - end.stars[0].x, end.stars[1].y - end.stars[0].y) - nomSep) < 1e-12);
+    assert.ok(Math.abs(Math.hypot(end.stars[1].vx - end.stars[0].vx, end.stars[1].vy - end.stars[0].vy) - nomV) < 1e-9);
+  }
+
+  // figure8_waltz starless safe no-op (kills M-V12-03)
+  {
+    const f8 = createEngine({ presetId: "figure8_waltz" });
+    const before = f8.getSnapshot();
+    const res = f8.setStarMassScale(1.8);
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "no_star");
+    const after = f8.getSnapshot();
+    assert.equal(after.dirty, false);
+    assert.equal(after.eps, 0);
+    assert.equal(after.energyDrift, before.energyDrift);
+    assert.equal(after.bodies[0].x, before.bodies[0].x);
+    assert.equal(after.bodies[0].mass, before.bodies[0].mass);
+  }
+
+  // Hostile setStarMassScale inputs, clamping & updateBody star_protected
+  {
+    const e = createEngine({ presetId: "winter_solstice" });
+    for (const bad of [NaN, Infinity, -Infinity]) {
+      const r = e.setStarMassScale(bad);
+      assert.equal(r.ok, false);
+      assert.equal(r.reason, "non_finite");
+    }
+    for (const bad of ["1.5", null, undefined, {}, true]) {
+      const r = e.setStarMassScale(bad);
+      assert.equal(r.ok, false);
+      assert.equal(r.reason, "invalid_primitive");
+    }
+    assert.equal(e.getStarMassScale(), 1.0);
+    assert.equal(e.setStarMassScale(-2).starMassScale, 0.40);
+    assert.equal(e.setStarMassScale(0).starMassScale, 0.40);
+    assert.equal(e.setStarMassScale(999).starMassScale, 2.50);
+    assert.equal(e.updateBody("star-0", { mass: 2.0 }).reason, "star_protected");
+  }
+
+  // Undo & preset reset restore starMassScale cleanly
+  {
+    const e = createEngine({ presetId: "winter_solstice" });
+    e.setPhysicsMode("clockwork", { instant: true });
+    const undo = e.captureUndoSnapshot();
+    for (let k = 1; k <= 10; k += 1) e.setStarMassScale(1.0 + k * 0.05);
+    assert.equal(e.getStarMassScale(), 1.5);
+    assert.equal(e.restoreUndoSnapshot(undo).ok, true);
+    assert.equal(e.getStarMassScale(), 1.0);
+    assert.equal(e.getStellarClass(), "golden_sun");
+    assert.equal(e.getSnapshot().stars[0].mass, 1.0);
+    e.setStarMassScale(2.2);
+    e.loadPreset("winter_solstice");
+    assert.equal(e.getStarMassScale(), 1.0);
+  }
+
+  // 2.50x absorbed planet survives re-scaling & blueprint round-trip (TC-12.1.10 / TC-12.1.13 / T-2)
+  {
+    const e = createEngine({ presetId: "open_sky" });
+    e.setStarMassScale(2.50);
+    e.launchBody({ x: 0.25, y: 0 }, { x: -0.9, vy: 0, y: 0 }, { mass: 0.0025 });
+    let merged = 0;
+    for (let k = 0; k < 20; k += 1) merged += e.step(0.02, 100 + k * 20).mergedEvents.length;
+    assert.equal(merged, 1);
+    const absorbedMass = e.getSnapshot().stars[0].mass;
+    assert.ok(Math.abs(absorbedMass - 2.5025) < 1e-12, `Expected 2.5025, got ${absorbedMass}`);
+
+    const enc1 = e.encodeBlueprint({ theme: "midnight" });
+    const enc2 = e.encodeBlueprint({ theme: "midnight", compact: true });
+    assert.equal(decodeBlueprint(enc1.payload).ok, true, "v:1 rejected absorbed 2.5025 star!");
+    assert.equal(decodeBlueprint(enc2.payload).ok, true, "v:2 rejected absorbed 2.5025 star!");
+    assert.equal(e.setStarMassScale(1.0).ok, true);
+    assert.ok(Math.abs(e.getSnapshot().stars[0].mass - 1.0025) < 1e-12);
+  }
+});
+
+test("v1.2 TC-12.1.11..14: Blueprint v:1 & v:2 star mass round-trip & hostile matrix", () => {
+  const protoBefore = Object.getOwnPropertyNames(Object.prototype).sort().join(",");
+  for (const pid of ["winter_solstice", "binary_hearth"]) {
+    for (const scale of [0.40, 1.00, 1.75, 2.50]) {
+      const e = createEngine({ presetId: pid });
+      e.setStarMassScale(scale);
+      for (const compact of [false, true]) {
+        const enc = e.encodeBlueprint({ theme: "midnight", compact });
+        assert.equal(enc.ok, true);
+        const dec = decodeBlueprint(enc.payload);
+        assert.equal(dec.ok, true, `${pid}@${scale} compact=${compact} failed: ${dec.reason}`);
+        const clone = createEngine();
+        assert.equal(clone.applyBlueprint(dec.value).ok, true);
+        assert.ok(Math.abs(clone.getStarMassScale() - scale) < 1e-5);
+        assert.equal(clone.getStellarClass(), getStellarClass(scale));
+      }
+    }
+  }
+
+  // 24-body open_sky + 2.50x + Arm B + title + dedication stays < 2,000 base64url chars in v:2
+  {
+    const f = createEngine({ presetId: "open_sky" });
+    f.setStarMassScale(2.50);
+    for (let k = 0; k < 23; k += 1) f.quickAddBody();
+    f.setSecondArm({ enabled: true, angleDeg: 180 });
+    f.setDedication("For Mira · 冬 ✦");
+    const enc = f.encodeBlueprint({ theme: "midnight", title: "Singularity", compact: true });
+    assert.equal(enc.ok, true);
+    assert.ok(enc.byteLength < 2000, `v:2 24-body + 2.50x len ${enc.byteLength} >= 2000`);
+    assert.equal(decodeBlueprint(enc.payload).ok, true);
+  }
+
+  // Isolated hostile star mass matrix across BOTH v:1 and v:2 (kills M-V12-09)
+  const baseEng = createEngine({ presetId: "winter_solstice" });
+  const v1Base = JSON.parse(baseEng.encodeBlueprint({ theme: "midnight" }).json);
+  const v2Base = JSON.parse(baseEng.encodeBlueprint({ theme: "midnight", compact: true }).json);
+  const expectFail = (label, raw, reason) => {
+    const r = decodeBlueprint(raw, { format: "json" });
+    assert.equal(r.ok, false, `${label} unexpectedly succeeded`);
+    assert.equal(r.reason, reason, `${label} wrong reason ${r.reason}`);
+    assert.equal(({}).polluted, undefined);
+  };
+  for (const [badMass, reason] of [[0, "out_of_range"], [-1.0, "out_of_range"], [0.05, "out_of_range"], [0.19, "out_of_range"], [2.61, "out_of_range"], [10.01, "out_of_range"], ["1.5", "non_finite"]]) {
+    const o1 = structuredClone(v1Base);
+    o1.bodies[0].mass = badMass;
+    expectFail(`v1 starMass=${badMass}`, JSON.stringify(o1), reason);
+    const o2 = structuredClone(v2Base);
+    o2.b[0][4] = badMass;
+    expectFail(`v2 starMass=${badMass}`, JSON.stringify(o2), reason);
+  }
+  expectFail("v1 starMass=1e999", JSON.stringify(v1Base).replace('"mass":1', '"mass":1e999'), "non_finite");
+  expectFail("v2 starMass=1e999", JSON.stringify(v2Base).replace(",1,", ",1e999,"), "non_finite");
+  expectFail("v1 extra starMassScale", JSON.stringify({ ...v1Base, starMassScale: 2.0 }), "unknown_key");
+  expectFail("v2 extra starMassScale", JSON.stringify({ ...v2Base, starMassScale: 2.0 }), "unknown_key");
+  assert.equal(Object.getOwnPropertyNames(Object.prototype).sort().join(","), protoBefore);
+});
+
+test("v1.2 TC-12.2.1..11: Shooting star massless parity, pool, deflection, debounce, mute/solo, empty sky & ambient timer", () => {
+  // TC-12.2.1: Strict bit-for-bit massless parity (kills M-V12-05)
+  for (const pid of ["winter_solstice", "binary_hearth", "figure8_waltz"]) {
+    const a = createEngine({ presetId: pid });
+    const b = createEngine({ presetId: pid });
+    assert.equal(b.launchShootingStar({ worldX: 1.5, worldY: 0.4 }).ok, true);
+    assert.equal(b.launchShootingStar({ worldX: -1.8, worldY: -0.6 }).ok, true);
+    for (let k = 0; k < 200; k += 1) {
+      a.step(0.05, 1000 + k * 50);
+      b.step(0.05, 1000 + k * 50);
+    }
+    const sa = a.getSnapshot();
+    const sb = b.getSnapshot();
+    assert.equal(sa.simTime, sb.simTime);
+    assert.equal(sa.energyDrift, sb.energyDrift);
+    assert.equal(sa.bodyCount, sb.bodyCount);
+    assert.equal(sa.bodies.length, sb.bodies.length);
+    for (let i = 0; i < sa.bodies.length; i += 1) {
+      assert.equal(sa.bodies[i].x, sb.bodies[i].x, `${pid} body ${i}.x perturbed!`);
+      assert.equal(sa.bodies[i].y, sb.bodies[i].y, `${pid} body ${i}.y perturbed!`);
+      assert.equal(sa.bodies[i].vx, sb.bodies[i].vx, `${pid} body ${i}.vx perturbed!`);
+      assert.equal(sa.bodies[i].vy, sb.bodies[i].vy, `${pid} body ${i}.vy perturbed!`);
+      assert.equal(sa.bodies[i].mass, sb.bodies[i].mass, `${pid} body ${i}.mass perturbed!`);
+    }
+    assert.equal(a.encodeBlueprint().payload, b.encodeBlueprint().payload, `${pid} blueprint altered!`);
+    // Separate PRNG check: quickAddBody places identically!
+    const qa = a.quickAddBody();
+    const qb = b.quickAddBody();
+    assert.equal(qa.body.x, qb.body.x);
+    assert.equal(qa.body.y, qb.body.y);
+  }
+
+  // TC-12.2.2: MAX_BODIES = 24 + MAX_SHOOTING_STARS = 2 pool cap (kills M-V12-07)
+  {
+    const full = createEngine({ presetId: "open_sky" });
+    for (let k = 0; k < 23; k += 1) assert.equal(full.quickAddBody().ok, true);
+    assert.equal(full.getSnapshot().bodyCount, MAX_BODIES);
+    assert.equal(full.launchShootingStar().ok, true);
+    assert.equal(full.launchShootingStar().ok, true);
+    assert.equal(full.getSnapshot().shootingStars.length, 2);
+    const third = full.launchShootingStar();
+    assert.equal(third.ok, false);
+    assert.equal(third.reason, "pool_full");
+    assert.equal(full.getSnapshot().shootingStars.length, 2);
+  }
+
+  // TC-12.2.3: Gravity-bent hyperbolic curve; 2.50x bends strictly more than 0.40x & neither is captured
+  {
+    const measureDeflection = (scale) => {
+      const e = createEngine({ presetId: "open_sky" });
+      e.setStarMassScale(scale);
+      const launched = e.launchShootingStar({ worldX: 1.25, worldY: 0.0 });
+      assert.equal(launched.ok, true);
+      const v0x = launched.shootingStar.vx;
+      const v0y = launched.shootingStar.vy;
+      const ang0 = Math.atan2(v0y, v0x);
+      let lastAng = ang0;
+      let minStar = Infinity;
+      for (let k = 0; k < 120; k += 1) {
+        e.step(0.05, k * 50);
+        const ss = e.getSnapshot().shootingStars;
+        if (ss.length === 0) break;
+        lastAng = Math.atan2(ss[0].vy, ss[0].vx);
+        minStar = Math.min(minStar, Math.hypot(ss[0].x, ss[0].y));
+      }
+      assert.equal(e.getSnapshot().shootingStars.length, 0, `Comet still captured at scale=${scale}`);
+      assert.ok(minStar > 0.22, `Comet hit star at scale=${scale}: ${minStar}`);
+      let delta = lastAng - ang0;
+      while (delta > Math.PI) delta -= 2 * Math.PI;
+      while (delta < -Math.PI) delta += 2 * Math.PI;
+      return Math.abs(delta);
+    };
+    const dLow = measureDeflection(0.40);
+    const dHigh = measureDeflection(2.50);
+    assert.ok(dLow > 0.01, `Expected nonzero deflection at 0.40x, got ${dLow}`);
+    assert.ok(dHigh > dLow, `Expected stronger bend at 2.50x (${dHigh}) > 0.40x (${dLow})`);
+  }
+
+  // TC-12.2.4: figure8_waltz smooth arc & zero perturbation
+  {
+    const f8 = createEngine({ presetId: "figure8_waltz" });
+    assert.equal(f8.launchShootingStar({ worldX: 1.6, worldY: 0.2 }).ok, true);
+    for (let k = 0; k < 120; k += 1) {
+      const sr = f8.step(0.05, k * 50);
+      assert.equal(sr.watchdogRolledBack, false);
+      for (const ev of sr.shootingStarEvents) {
+        assert.ok(Number.isFinite(ev.freqHz) && ev.freqHz > 0);
+      }
+    }
+    assert.equal(f8.getSnapshot().shootingStars.length, 0);
+  }
+
+  // TC-12.2.5 & TC-12.2.6: In-key schema across all 5 scales + once-per-pass debounce (kills M-V12-06)
+  {
+    for (const scaleId of ["lydian", "dorian", "pentatonic", "hirajoshi", "just"]) {
+      const e = createEngine({ presetId: "winter_solstice", scaleId });
+      const validFreqs = new Set(getScaleNotes(scaleId).map((n) => n.freqHz));
+      assert.equal(e.launchShootingStar({ worldX: 1.0, worldY: 0.0 }).ok, true);
+      const seenPairs = new Set();
+      let total = 0;
+      for (let k = 0; k < 120; k += 1) {
+        const sr = e.step(0.05, k * 50);
+        for (const ev of sr.shootingStarEvents) {
+          total += 1;
+          assert.ok(ev.radialNorm >= 0 && ev.radialNorm <= 1);
+          assert.ok(ev.screenXNorm >= -1 && ev.screenXNorm <= 1);
+          assert.ok(ev.intensity > 0 && ev.intensity <= 1);
+          assert.ok(validFreqs.has(ev.freqHz), `${scaleId} emitted out-of-key freq ${ev.freqHz}`);
+          const pair = `${ev.cometId}|${ev.bodyId}`;
+          assert.equal(seenPairs.has(pair), false, `Double-pluck detected for ${pair}!`);
+          seenPairs.add(pair);
+        }
+      }
+      assert.ok(total > 0, `Expected ring plucks in ${scaleId}`);
+    }
+  }
+
+  // TC-12.2.7: Mute & Solo respect
+  {
+    const e = createEngine({ presetId: "winter_solstice" });
+    e.updateBody("b-1", { muted: true });
+    e.launchShootingStar({ worldX: 1.0, worldY: 0.0 });
+    const evs = [];
+    for (let k = 0; k < 120; k += 1) evs.push(...e.step(0.05, k * 50).shootingStarEvents);
+    assert.equal(evs.some((x) => x.bodyId === "b-1"), false, "Muted body should not emit pluck");
+
+    const eSolo = createEngine({ presetId: "winter_solstice" });
+    eSolo.updateBody("b-2", { solo: true });
+    eSolo.launchShootingStar({ worldX: 1.0, worldY: 0.0 });
+    const soloEvs = [];
+    for (let k = 0; k < 120; k += 1) soloEvs.push(...eSolo.step(0.05, k * 50).shootingStarEvents);
+    assert.ok(soloEvs.every((x) => x.bodyId === "b-2"), "Non-solo body emitted pluck!");
+  }
+
+  // TC-12.2.8: Empty-sky fallback plucks 3-4 reference rings (kills M-V12-08)
+  {
+    const empty = createEngine({ presetId: "open_sky" });
+    empty.launchShootingStar({ worldX: 0.95, worldY: 0.0 });
+    const evs = [];
+    for (let k = 0; k < 120; k += 1) evs.push(...empty.step(0.05, k * 50).shootingStarEvents);
+    assert.ok(evs.length >= 3 && evs.length <= 4, `Expected 3-4 empty-sky plucks, got ${evs.length}`);
+    const lydianFreqs = new Set(getScaleNotes("lydian").map((n) => n.freqHz));
+    assert.ok(evs.every((x) => lydianFreqs.has(x.freqHz)));
+  }
+
+  // TC-12.2.9: Pool lifecycle over 50 sequential launches (zero leak; isolate from ambient timer)
+  {
+    const e = createEngine({ presetId: "open_sky" });
+    e.setAmbientShootingStars(false);
+    for (let n = 0; n < 50; n += 1) {
+      assert.equal(e.launchShootingStar().ok, true, `Launch #${n} failed`);
+      for (let k = 0; k < 110; k += 1) e.step(0.05, n * 6000 + k * 50);
+      assert.equal(e.getSnapshot().shootingStars.length, 0);
+    }
+  }
+
+  // TC-12.2.10 & TC-12.2.11: Pause freeze, Card suppressAmbient, grace 18s, [55,85]s interval, hostile cue & lifecycle clear
+  {
+    const e = createEngine({ presetId: "winter_solstice" });
+    // First 18s: zero ambient spawns
+    for (let k = 0; k < 360; k += 1) {
+      e.step(0.05, k * 50);
+      assert.equal(e.getSnapshot().shootingStars.length, 0, "Ambient spawned inside 18s grace!");
+    }
+    // While Card overlay open (suppressAmbient: true): zero ambient spawns over 120s
+    for (let k = 0; k < 2400; k += 1) {
+      e.step(0.05, 18000 + k * 50, { suppressAmbient: true });
+      assert.equal(e.getSnapshot().shootingStars.length, 0, "Ambient spawned during Card overlay!");
+    }
+    // Unsuppressed: ambient spawns strictly inside [55, 85]s (and > 18s grace)
+    let firstAmbientSec = -1;
+    for (let k = 0; k < 2400; k += 1) {
+      e.step(0.05, 200000 + k * 50);
+      if (firstAmbientSec < 0 && e.getSnapshot().shootingStars.length > 0) {
+        firstAmbientSec = (k + 1) * 0.05 + 18;
+      }
+    }
+    assert.ok(firstAmbientSec >= 55 && firstAmbientSec <= 103, `Ambient fired at ${firstAmbientSec}s outside expected window`);
+
+    // Ambient Off: 200s yields zero spawns; paused freezes active comet
+    e.loadPreset("winter_solstice");
+    assert.equal(e.getSnapshot().shootingStars.length, 0);
+    e.setAmbientShootingStars(false);
+    assert.equal(e.getAmbientShootingStars(), false);
+    for (let k = 0; k < 4000; k += 1) {
+      e.step(0.05, 400000 + k * 50);
+      assert.equal(e.getSnapshot().shootingStars.length, 0);
+    }
+    assert.equal(e.launchShootingStar({ worldX: NaN, worldY: Infinity }).ok, true);
+    const activeBeforePause = e.getSnapshot().shootingStars[0];
+    e.togglePaused();
+    for (let k = 0; k < 40; k += 1) e.step(0.05, 600000 + k * 50);
+    assert.equal(e.getSnapshot().shootingStars[0].x, activeBeforePause.x);
+    assert.equal(e.getSnapshot().shootingStars[0].ageSec, activeBeforePause.ageSec);
+  }
 });

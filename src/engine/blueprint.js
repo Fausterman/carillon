@@ -34,6 +34,8 @@ import {
   Q_MIN_DEFAULT,
   DEFAULT_EPS,
   R_STAR_COLLISION,
+  STAR_BLUEPRINT_MASS_MIN,
+  STAR_BLUEPRINT_MASS_MAX,
   MASS_MIN,
   MASS_MAX,
   SECOND_ARM_MIN_DEG,
@@ -685,8 +687,8 @@ function decodeBlueprintV2(parsed) {
     const voice = VOICE_IDS[voiceIdx];
     const triadIndex = triadCode - 1;
 
-    const maxAllowedMass = isStar ? 10.0 : isExactFigure8 ? 10.0 : MASS_MAX;
-    const minAllowedMass = isStar ? Number.MIN_VALUE : MASS_MIN;
+    const maxAllowedMass = isStar ? STAR_BLUEPRINT_MASS_MAX : isExactFigure8 ? 10.0 : MASS_MAX;
+    const minAllowedMass = isStar ? STAR_BLUEPRINT_MASS_MIN : MASS_MIN;
     if (mass < minAllowedMass || mass > maxAllowedMass) {
       return { ok: false, reason: "out_of_range" };
     }
@@ -977,8 +979,9 @@ export function decodeBlueprint(raw, opts = {}) {
     const starsInRoot = parsed.bodies.filter((b) => isPlainObject(b) && b.isStar === true).length;
     const isExactFigure8 =
       presetId === "figure8_waltz" && starsInRoot === 0 && parsed.bodies.length === 3;
-    const maxAllowedMass = isStar ? 10.0 : isExactFigure8 ? 10.0 : MASS_MAX;
-    if (rawBody.mass <= 0 || rawBody.mass > maxAllowedMass) {
+    const maxAllowedMass = isStar ? STAR_BLUEPRINT_MASS_MAX : isExactFigure8 ? 10.0 : MASS_MAX;
+    const minAllowedMass = isStar ? STAR_BLUEPRINT_MASS_MIN : 0;
+    if (rawBody.mass <= 0 || rawBody.mass < minAllowedMass || rawBody.mass > maxAllowedMass) {
       return { ok: false, reason: "out_of_range" };
     }
     if (rawBody.radiusWorld <= 0 || rawBody.radiusWorld > 1.0) {

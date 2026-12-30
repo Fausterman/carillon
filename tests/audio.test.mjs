@@ -20,10 +20,16 @@ import {
   synthesizeKarplusStrong,
   clearKarplusCache,
 } from "../src/audio/dsp/karplus_strong.js";
+import { VOICE_IDS as ENGINE_VOICE_IDS } from "../src/engine/constants.js";
 import {
   VOICE_IDS,
+  AUDIO_ONLY_VOICE_IDS,
+  SYNTH_VOICE_IDS,
+  STARDUST_GAIN,
   BRASS_BELL_PARTIALS,
+  getVoiceEnvelopeConfig,
   getActiveBrassBellPartials,
+  getActiveStardustPartials,
   buildEnvelopeSchedule,
   getVoiceStopTime,
   synthesizeVoiceBuffer,
@@ -1105,5 +1111,232 @@ describe("AudioEngine Web Audio lifecycle, envelopes, voice stealing & 2000-chim
     assert.throws(() => {
       conv.buffer = wrongRateBuf;
     }, /NotSupportedError/);
+  });
+});
+
+function goertzelMag(samples, sampleRate, targetHz, maxSamples = 8192) {
+  const n = Math.min(samples.length, maxSamples);
+  const omega = (2 * Math.PI * targetHz) / sampleRate;
+  const coeff = 2 * Math.cos(omega);
+  let sPrev = 0;
+  let sPrev2 = 0;
+  for (let i = 0; i < n; i += 1) {
+    // Hann window reduces spectral leakage between nearby partials
+    const w = 0.5 * (1 - Math.cos((2 * Math.PI * i) / Math.max(1, n - 1)));
+    const s = samples[i] * w + coeff * sPrev - sPrev2;
+    sPrev2 = sPrev;
+    sPrev = s;
+  }
+  const power = sPrev2 * sPrev2 + sPrev * sPrev - coeff * sPrev * sPrev2;
+  return Math.sqrt(Math.max(0, power)) / Math.max(1, n);
+}
+
+describe("v1.2 Stardust Shooting Star Voice & AudioEngine Pluck (D-V12-7, TC-12.3.1..5)", () => {
+  it("isolates 'stardust' outside planet VOICE_IDS while preserving v2 2-bit cap (TC-12.3.1, T-1)", () => {
+    assert.equal(ENGINE_VOICE_IDS.length, 4);
+    assert.equal(ENGINE_VOICE_IDS.includes("stardust"), false);
+    assert.equal(VOICE_IDS.length, 4);
+    assert.equal(VOICE_IDS.includes("stardust"), false);
+    assert.deepEqual(AUDIO_ONLY_VOICE_IDS, ["stardust"]);
+    assert.equal(SYNTH_VOICE_IDS.includes("stardust"), true);
+
+    const starBuf = synthesizeVoiceBuffer("stardust", 523.25, 44100);
+    const celestaBuf = synthesizeVoiceBuffer("celesta", 523.25, 44100);
+    assert.ok(starBuf instanceof Float32Array && starBuf.length > 44100);
+    let maxDiff = 0;
+    for (let i = 0; i < Math.min(starBuf.length, celestaBuf.length); i += 1) {
+      maxDiff = Math.max(maxDiff, Math.abs(starBuf[i] - celestaBuf[i]));
+    }
+    assert.ok(maxDiff > 0.05, "stardust must use its own synthesis kernel, not fallback to celesta");
+  });
+
+  it("enforces attack >= 6ms, decay [0.90, 1.35]s, 2x/3x shimmer, and strict <0.45*fs Nyquist culling (TC-12.3.3, M-V12-10)", () => {
+    const cfg = getVoiceEnvelopeConfig("stardust");
+    assert.ok(cfg.attackSec >= 0.006, `attackSec ${cfg.attackSec} must be >= 6 ms`);
+    assert.ok(cfg.defaultDecaySec >= 0.90 && cfg.defaultDecaySec <= 1.35);
+
+    const sched = buildEnvelopeSchedule("stardust", 0, 0.8);
+    assert.equal(sched[0].value, 0);
+    assert.ok(sched[1].time >= 0.006);
+    assert.ok(sched[2].time >= 0.90 && sched[2].time <= 1.35);
+    assert.ok(sched[2].value > 0);
+
+    // 440 Hz @ 44100: fundamental, 2x (880 Hz), and 3x (1320 Hz) all active & measurable
+    const p440 = getActiveStardustPartials(440, 44100);
+    assert.deepEqual(
+      p440.map((p) => p.ratio),
+      [1.0, 2.0, 3.0],
+    );
+    clearVoiceBufferCache();
+    const buf440 = synthesizeVoiceBuffer("stardust", 440, 44100);
+    const m1 = goertzelMag(buf440, 44100, 440);
+    const m2 = goertzelMag(buf440, 44100, 880);
+    const m3 = goertzelMag(buf440, 44100, 1320);
+    assert.ok(m1 > 0.05 && m2 > 0.01 && m3 > 0.005, "expected fundamental + 2x + 3x shimmer partials");
+
+    // 9000 Hz @ 44100: 2x (18 kHz < 19.845 kHz) active; 3x (27 kHz >= 19.845 kHz) culled (no 17.1 kHz alias)
+    const p9000 = getActiveStardustPartials(9000, 44100);
+    assert.deepEqual(
+      p9000.map((p) => p.ratio),
+      [1.0, 2.0],
+    );
+    const buf9000 = synthesizeVoiceBuffer("stardust", 9000, 44100);
+    const mag9kFund = goertzelMag(buf9000, 44100, 9000);
+    const mag9k2x = goertzelMag(buf9000, 44100, 18000);
+    const mag9kAlias3x = goertzelMag(buf9000, 44100, 44100 - 27000); // 17100 Hz
+    assert.ok(mag9k2x > mag9kFund * 0.1, "expected 2x partial at 18 kHz to survive Nyquist cull");
+    assert.ok(
+      mag9kAlias3x < mag9kFund * 0.01,
+      `3x partial must be Nyquist-culled (alias/fund=${mag9kAlias3x / mag9kFund})`,
+    );
+
+    // 12000 Hz @ 44100: both 2x (24 kHz) and 3x (36 kHz) culled (no 20.1 kHz or 8.1 kHz aliases)
+    const p12000 = getActiveStardustPartials(12000, 44100);
+    assert.deepEqual(
+      p12000.map((p) => p.ratio),
+      [1.0],
+    );
+    const buf12000 = synthesizeVoiceBuffer("stardust", 12000, 44100);
+    const mag12kFund = goertzelMag(buf12000, 44100, 12000);
+    const mag12kAlias2x = goertzelMag(buf12000, 44100, 44100 - 24000); // 20100 Hz
+    const mag12kAlias3x = goertzelMag(buf12000, 44100, 44100 - 36000); // 8100 Hz
+    assert.ok(mag12kAlias2x < mag12kFund * 0.01, "2x partial at 24 kHz must be Nyquist-culled");
+    assert.ok(mag12kAlias3x < mag12kFund * 0.01, "3x partial at 36 kHz must be Nyquist-culled");
+  });
+
+  it("produces finite click-free bounded stardust waveforms and exact -4 dB mix under chimes (TC-12.3.4, M-V12-11)", () => {
+    for (const sr of [44100, 48000]) {
+      for (const freqHz of [130.8, 261.6, 523.3, 1046.5, 4186.0]) {
+        const buf = synthesizeVoiceBuffer("stardust", freqHz, sr);
+        let peak = 0;
+        for (let i = 0; i < buf.length; i += 1) {
+          assert.ok(Number.isFinite(buf[i]), `non-finite sample at ${freqHz}Hz/${sr}Hz`);
+          peak = Math.max(peak, Math.abs(buf[i]));
+        }
+        assert.ok(Math.abs(buf[0]) < 0.01, `expected soft onset at sample 0, got ${buf[0]}`);
+        assert.ok(peak > 0.2 && peak <= 0.98, `unexpected peak ${peak} at ${freqHz}Hz`);
+
+        const tailLen = Math.round(0.1 * sr);
+        let tailSq = 0;
+        for (let i = buf.length - tailLen; i < buf.length; i += 1) {
+          tailSq += buf[i] * buf[i];
+        }
+        const tailRms = Math.sqrt(tailSq / tailLen);
+        assert.ok(tailRms < peak * 0.2, `expected decayed tail, got rms=${tailRms} vs peak=${peak}`);
+      }
+    }
+
+    // Check -4 dB mix gain in AudioEngine relative to equivalent meridian chime
+    const { MockAudioContext, instances } = createMockAudioContextClass(48000);
+    const engine = createAudioEngine({ AudioContextClass: MockAudioContext });
+    engine.unlockFromGesture();
+    const ctx = instances[0];
+
+    assert.equal(
+      engine.triggerChime({ bodyId: "b1", freqHz: 440, voice: "celesta", pan: 0, intensity: 0.8 }),
+      true,
+    );
+    assert.equal(
+      engine.triggerShootingStarPluck({ cometId: 1, bodyId: "b1", freqHz: 440, screenXNorm: 0, intensity: 0.8 }),
+      true,
+    );
+    assert.equal(
+      engine.playShootingStarPluck({ cometId: 2, bodyId: "b1", freqHz: 440, screenXNorm: 0, intensity: 0.8 }),
+      true,
+    );
+    assert.equal(
+      engine.triggerChime({ bodyId: "b2", freqHz: 440, voice: "stardust", pan: 0, intensity: 0.8 }),
+      true,
+    );
+
+    const chimePeak = ctx.sources[0].voiceGainNode.gain.events.find(
+      (e) => e.type === "linearRampToValueAtTime",
+    ).value;
+    const expectedDbGain = Math.pow(10, -4 / 20);
+    for (const idx of [1, 2, 3]) {
+      const pluckGain = ctx.sources[idx].voiceGainNode.gain.events;
+      const attackEv = pluckGain.find((e) => e.type === "linearRampToValueAtTime");
+      assert.ok(attackEv.time - pluckGain[0].time >= 0.006);
+      const ratio = attackEv.value / chimePeak;
+      assert.ok(
+        Math.abs(ratio - expectedDbGain) < 0.02 && Math.abs(ratio - STARDUST_GAIN) < 1e-6,
+        `expected -4 dB (${expectedDbGain.toFixed(4)}) gain ratio, got ${ratio}`,
+      );
+    }
+    engine.dispose();
+  });
+
+  it("clamps screenXNorm pan, enforces locked/mute/volume, and caps 30 simultaneous plucks at MAX_ACTIVE_VOICES=16 (TC-12.3.5, M-V12-11)", () => {
+    const { MockAudioContext, instances } = createMockAudioContextClass(48000);
+    const engine = createAudioEngine({ AudioContextClass: MockAudioContext });
+
+    // Locked state: must not create AudioContext or play nodes
+    assert.equal(
+      engine.triggerShootingStarPluck({ cometId: 1, bodyId: "b1", freqHz: 523.25, screenXNorm: 0.1, intensity: 0.7 }),
+      false,
+    );
+    assert.equal(instances.length, 0);
+
+    engine.unlockFromGesture();
+    const ctx = instances[0];
+
+    // Muted state: 0 sources created
+    engine.setMuted(true);
+    assert.equal(
+      engine.triggerShootingStarPluck({ cometId: 1, bodyId: "b1", freqHz: 523.25, screenXNorm: 0.1, intensity: 0.7 }),
+      false,
+    );
+    assert.equal(
+      engine.playShootingStarPluck({ cometId: 1, bodyId: "b1", freqHz: 523.25, screenXNorm: 0.1, intensity: 0.7 }),
+      false,
+    );
+    assert.equal(ctx.sources.length, 0);
+
+    // Unmuted + mutedOrDimmed event: 0 sources created
+    engine.setMuted(false);
+    assert.equal(
+      engine.triggerShootingStarPluck({ cometId: 1, bodyId: "b1", freqHz: 523.25, screenXNorm: 0.1, intensity: 0.7, mutedOrDimmed: true }),
+      false,
+    );
+    assert.equal(ctx.sources.length, 0);
+
+    // Pan clamping on extreme screenXNorm & Volume smoothing check
+    engine.setVolume(0.42);
+    assert.equal(
+      engine.triggerShootingStarPluck({ cometId: 1, bodyId: "b1", freqHz: 523.25, screenXNorm: -3.5, intensity: 0.7 }),
+      true,
+    );
+    assert.equal(
+      engine.triggerShootingStarPluck({ cometId: 1, bodyId: "b2", freqHz: 659.25, screenXNorm: 4.8, intensity: 0.7 }),
+      true,
+    );
+    const panners = ctx.allNodes.filter((n) => n.kind === "StereoPannerNode");
+    assert.equal(panners[panners.length - 2].pan.value, -1);
+    assert.equal(panners[panners.length - 1].pan.value, 1);
+
+    // Spam 30 simultaneous plucks -> cap <= 16, drains cleanly to 0 connected voices
+    for (let i = 0; i < 30; i += 1) {
+      assert.equal(
+        engine.triggerShootingStarPluck({
+          cometId: 9,
+          bodyId: `ring-${i}`,
+          freqHz: midiToFreq(48 + (i % 24)),
+          screenXNorm: ((i % 7) - 3) / 3,
+          intensity: 0.75,
+        }),
+        true,
+      );
+      assert.ok(engine.getActiveVoiceCount() <= MAX_ACTIVE_VOICES);
+    }
+
+    ctx.advanceTime(4.0);
+    assert.equal(engine.getActiveVoiceCount(), 0);
+    assert.equal(engine.getTotalConnectedVoiceCount(), 0);
+    for (const src of ctx.sources) {
+      assert.equal(src.ended, true);
+      assert.equal(src.disconnected, true);
+      assert.equal(src.voiceGainNode.disconnected, true);
+    }
+    engine.dispose();
   });
 });

@@ -119,6 +119,18 @@ vec3 softShoulder(vec3 c) {
   float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
   return c / (1.0 + 0.16 * max(lum, 0.0));
 }
+
+// Continuous 4-class Stellar Spectrum weights (UX_SPEC_V1_2.md §2.1).
+// Uses strictly ascending smoothstep(low, high, x) for 100% GLSL ES 3.00 spec safety!
+// At rawScale == 1.00, all four weights evaluate to exact 0.0.
+vec4 evalStellarWeights(float rawScale) {
+  float s = clamp(rawScale, 0.40, 2.50);
+  float dwarfT    = (s < 1.0) ? (1.0 - smoothstep(0.40, 1.00, s)) : 0.0;
+  float giantT    = (s > 1.0) ? smoothstep(1.00, 1.75, s) : 0.0;
+  float collapseT = smoothstep(1.88, 2.04, s);
+  float singDepth = smoothstep(2.00, 2.50, s);
+  return vec4(dwarfT, giantT, collapseT, singDepth);
+}
 `;
 
 // ---------------------------------------------------------------------------
@@ -724,6 +736,7 @@ uniform float u_sunRot;
 uniform float u_themeMix;
 uniform float u_reducedMotion;
 uniform float u_variant; // 0.0 Star A, 1.0 Star B
+uniform float u_starMassScale; // 0.40..2.50 (1.00 = v1.1.3 exact Golden Sun)
 
 out vec4 fragColor;
 ${GLSL_NOISE_COMMON}
@@ -736,6 +749,12 @@ void main() {
   float mnWeight = 1.0 - smoothstep(0.35, 0.55, u_themeMix);
   float dlWeight = smoothstep(0.45, 0.65, u_themeMix);
 
+  vec4 sw = evalStellarWeights(u_starMassScale);
+  float dwarfT = sw.x;
+  float giantT = sw.y;
+  float collapseT = sw.z;
+  float singDepth = sw.w;
+
   if (u_themeMix < 0.5) {
     // Midnight Observatory: 3-stop bounded radial corona (<= 5.2*R_star, additive)
     float ang = (r > 1e-4) ? atan(p.y, p.x) : 0.0;
@@ -745,12 +764,23 @@ void main() {
       0.94,
       u_reducedMotion
     );
-    float edgeClip = smoothstep(5.2, 3.7, r);
-    float dEdge = max(0.0, r - 0.96);
+    float edgeClip = 1.0 - smoothstep(3.7, 5.2, r);
+    float cScale = (u_starMassScale < 1.0)
+      ? mix(1.0, 0.72, dwarfT)
+      : mix(mix(1.0, 1.22, giantT), 0.94, collapseT);
+    float dEdge = max(0.0, r - 0.96) / max(cScale, 0.5);
 
     vec3 c1 = vec3(1.0000, 0.9020, 0.6784); // #FFE6AD
     vec3 c2 = mix(vec3(0.8314, 0.6078, 0.2941), vec3(0.8510, 0.5490, 0.3843), u_variant); // #D49B4B / #D98C62
     vec3 c3 = vec3(0.4196, 0.2980, 0.1412); // #6B4C24
+
+    c1 = mix(c1, vec3(0.9569, 0.6627, 0.4078), dwarfT); // #F4A968 Amber Dwarf
+    c2 = mix(c2, vec3(0.6588, 0.2980, 0.1333), dwarfT); // #A84C22
+    c3 = mix(c3, vec3(0.3020, 0.1333, 0.0706), dwarfT); // #4D2212
+
+    c1 = mix(c1, vec3(0.7961, 0.8941, 1.0000), giantT); // #CBE4FF Blue Giant
+    c2 = mix(c2, vec3(0.2902, 0.5098, 0.8000), giantT); // #4A82CC
+    c3 = mix(c3, vec3(0.1098, 0.2039, 0.3843), giantT); // #1C3462
 
     float s1 = 0.78 * exp(-pow(max(dEdge / 0.24, 1e-6), 1.35));
     float s2 = 0.30 * exp(-dEdge / 0.82) * streamers;
@@ -758,18 +788,64 @@ void main() {
 
     vec3 glow = (c1 * s1 + c2 * s2 + c3 * s3) * edgeClip * mnWeight;
     float a = clamp((s1 + s2 + s3) * edgeClip * mnWeight, 0.0, 1.0);
+
+    if (collapseT > 0.001) {
+      // Midnight Singularity: blazing photon halo + subtle Doppler-asymmetric accretion shimmer
+      float pDist = max(r - 0.99, 0.0);
+      float sP = (0.95 + 0.15 * singDepth) * exp(-pow(max(pDist / 0.13, 1e-6), 1.45));
+      vec3 photonCol = mix(
+        vec3(1.0000, 0.9647, 0.8627), // #FFF6DC
+        vec3(0.9569, 0.7843, 0.4471), // #F4C872
+        smoothstep(0.0, 0.28, pDist)
+      );
+      float angSpin = ang - u_time * 0.42 * (1.0 - u_reducedMotion);
+      float doppler = 0.78 + 0.22 * cos(ang - 0.65);
+      float fil = 0.66 + 0.34 * fbm2(vec2(cos(angSpin) * 2.5, sin(angSpin) * 2.5) + vec2(r * 1.15, r * 0.72));
+      float accFade = exp(-max(0.0, r - 1.08) / (0.62 + 0.18 * singDepth))
+                    * (1.0 - smoothstep(2.2, 3.6, r))
+                    * smoothstep(0.96, 1.06, r);
+      float sAcc = 0.56 * accFade * fil * doppler;
+      float sVeil = 0.15 * exp(-max(0.0, r - 1.15) / 1.45) * (1.0 - smoothstep(2.8, 4.4, r));
+
+      vec3 singGlow = (
+        photonCol * sP +
+        vec3(0.7843, 0.5098, 0.2824) * sAcc + // #C88248 accretion shimmer
+        vec3(0.2314, 0.1608, 0.2667) * sVeil  // #3B2944 gravitational haze
+      ) * edgeClip * mnWeight;
+      float singA = clamp((sP + sAcc + sVeil) * edgeClip * mnWeight, 0.0, 1.0);
+      glow = mix(glow, singGlow, collapseT);
+      a = mix(a, singA, collapseT);
+    }
+
     fragColor = vec4(glow, a);
   } else {
-    // Daylight Atelier: subtle amber watercolor wash + 16/12 alternating engraved sunbeams
+    // Daylight Atelier: watercolor wash + 16/12 alternating engraved sunbeams -> Total Eclipse accretion arcs
     vec3 washCol = vec3(0.8745, 0.7059, 0.4078); // #DFB468
-    vec3 bronze  = vec3(0.5490, 0.3922, 0.1333); // #8C6422
+    vec3 bronze  = vec3(0.5490, 0.3922, 0.1333); // #8C6422 (non-text rays)
     vec3 deep    = vec3(0.4314, 0.3020, 0.0863); // #6E4D16
     vec3 gilt    = vec3(0.7882, 0.6039, 0.2314); // #C99A3B
 
-    float washA = 0.19 * exp(-max(0.0, r - 0.95) / 1.05) * smoothstep(3.6, 2.2, r);
+    washCol = mix(washCol, vec3(0.8314, 0.5569, 0.3686), dwarfT); // #D48E5E
+    bronze  = mix(bronze,  vec3(0.5490, 0.2941, 0.1412), dwarfT); // #8C4B24
+    deep    = mix(deep,    vec3(0.4078, 0.2039, 0.0863), dwarfT); // #683416
+    gilt    = mix(gilt,    vec3(0.7216, 0.4431, 0.2431), dwarfT); // #B8713E
+
+    washCol = mix(washCol, vec3(0.5490, 0.6941, 0.8510), giantT); // #8CB1D9
+    bronze  = mix(bronze,  vec3(0.2275, 0.3686, 0.5412), giantT); // #3A5E8A
+    deep    = mix(deep,    vec3(0.1412, 0.2471, 0.3882), giantT); // #243F63
+    gilt    = mix(gilt,    vec3(0.4314, 0.5843, 0.7608), giantT); // #6E95C2
+
+    washCol = mix(washCol, vec3(0.8745, 0.7059, 0.4078), collapseT); // #DFB468 eclipse wash
+
+    float washA = 0.19 * exp(-max(0.0, r - 0.95) / 1.05) * (1.0 - smoothstep(2.2, 3.6, r));
     vec4 outC = vec4(washCol, washA);
 
-    if (r >= 1.02 && r <= 2.16) {
+    float rayScale = (u_starMassScale < 1.0) ? mix(1.0, 0.82, dwarfT) : mix(1.0, 1.12, giantT);
+    float rMaxEven = 1.06 + (2.10 - 1.06) * rayScale;
+    float rMaxOdd  = 1.06 + (1.62 - 1.06) * rayScale;
+    float rayVis = 1.0 - collapseT;
+
+    if (rayVis > 0.005 && r >= 1.02 && r <= rMaxEven + 0.08) {
       float nRays = (u_variant > 0.5) ? 12.0 : 16.0;
       float sector = 6.2831853 / nRays;
       float ang = mod(atan(p.y, p.x) + u_sunRot + 6.2831853, 6.2831853);
@@ -778,29 +854,65 @@ void main() {
       float aaRad = 1.0 / max(r * u_starRadiusCss * u_dpr, 1.0);
 
       if (mod(idx, 2.0) < 0.5) {
-        // Even rays: straight tapered needles (r: 1.06 .. 2.10)
-        float tR = clamp((r - 1.06) / (2.10 - 1.06), 0.0, 1.0);
+        // Even rays: straight tapered needles
+        float tR = clamp((r - 1.06) / max(rMaxEven - 1.06, 0.05), 0.0, 1.0);
         float halfW = (1.0 - tR) * 0.085;
-        float rMask = smoothstep(1.03, 1.08, r) * (1.0 - smoothstep(2.06, 2.12, r));
+        float rMask = smoothstep(1.03, 1.08, r) * (1.0 - smoothstep(rMaxEven - 0.04, rMaxEven + 0.02, r));
         float fillM = (1.0 - smoothstep(halfW - aaRad, halfW + aaRad, abs(da))) * rMask;
         float spineW = (0.325 * u_dpr) / max(r * u_starRadiusCss * u_dpr, 1.0);
         float spineM = (1.0 - smoothstep(spineW - aaRad, spineW + aaRad, abs(da))) * fillM;
         vec3 rayCol = mix(bronze, deep, spineM * 0.72);
-        float rayA = fillM * mix(0.56, 0.65, spineM);
+        float rayA = fillM * mix(0.56, 0.65, spineM) * rayVis;
         outC = blendOver(outC, vec4(rayCol, rayA));
       } else {
-        // Odd rays: gently wavy flame rays (r: 1.06 .. 1.62)
-        float tR = clamp((r - 1.06) / (1.62 - 1.06), 0.0, 1.0);
+        // Odd rays: gently wavy flame rays
+        float tR = clamp((r - 1.06) / max(rMaxOdd - 1.06, 0.05), 0.0, 1.0);
         float daW = da - 0.045 * sin((r - 1.06) * 9.5);
         float halfW = (1.0 - tR) * 0.070;
-        float rMask = smoothstep(1.03, 1.08, r) * (1.0 - smoothstep(1.58, 1.64, r));
+        float rMask = smoothstep(1.03, 1.08, r) * (1.0 - smoothstep(rMaxOdd - 0.04, rMaxOdd + 0.02, r));
         float fillM = (1.0 - smoothstep(halfW - aaRad, halfW + aaRad, abs(daW))) * rMask;
         float edgeW = (0.60 * u_dpr) / max(r * u_starRadiusCss * u_dpr, 1.0);
         float edgeM = (1.0 - smoothstep(edgeW - aaRad, edgeW + aaRad, abs(abs(daW) - halfW))) * rMask;
         vec3 rayCol = mix(gilt, bronze, edgeM * 0.7);
-        float rayA = max(fillM * 0.50, edgeM * 0.45);
+        float rayA = max(fillM * 0.50, edgeM * 0.45) * rayVis;
         outC = blendOver(outC, vec4(rayCol, rayA));
       }
+    }
+
+    // Daylight Singularity: Total Solar Eclipse copperplate intaglio corona (UX_SPEC_V1_2 §2.4)
+    if (collapseT > 0.001) {
+      float ecWashA = 0.22 * exp(-max(0.0, r - 1.0) / 0.85) * (1.0 - smoothstep(1.9, 3.1, r)) * collapseT;
+      outC = blendOver(outC, vec4(vec3(0.8745, 0.7059, 0.4078), ecWashA));
+
+      float ang = (r > 1e-4) ? atan(p.y, p.x) : 0.0;
+      float rotEc = u_time * 0.18 * (1.0 - u_reducedMotion);
+      float pxPerR = max(u_starRadiusCss * u_dpr, 1.0);
+      float halfArcPx = 0.425 * u_dpr;
+      float aaPx = 0.85;
+      vec3 ecBronze = vec3(0.4314, 0.3020, 0.0863); // #6E4D16
+
+      float arcRadii[3] = float[3](1.24, 1.56, 1.94);
+      float arcAlphas[3] = float[3](0.46, 0.34, 0.22);
+      float arcOffsets[3] = float[3](0.35, 2.25, 4.40);
+      for (int aIdx = 0; aIdx < 3; aIdx++) {
+        float distPx = abs(r - arcRadii[aIdx]) * pxPerR;
+        float ringM = 1.0 - smoothstep(halfArcPx - aaPx, halfArcPx + aaPx, distPx);
+        float aRot = mod(ang - rotEc * (1.0 - 0.18 * float(aIdx)) + arcOffsets[aIdx] + 6.2831853, 6.2831853);
+        // Two graceful broken copperplate segments per ring
+        float seg1 = smoothstep(0.18, 0.32, aRot) * (1.0 - smoothstep(2.45, 2.62, aRot));
+        float seg2 = smoothstep(3.35, 3.52, aRot) * (1.0 - smoothstep(5.55, 5.72, aRot));
+        float segM = max(seg1, seg2);
+        outC = blendOver(outC, vec4(ecBronze, ringM * segM * arcAlphas[aIdx] * collapseT));
+      }
+
+      // Upper-left diamond-ring eclipse glint at ang = 2.35 rad, r = 1.08
+      vec2 dgP = (p - vec2(cos(2.35), sin(2.35)) * 1.08) * u_starRadiusCss;
+      float dStar = exp(-abs(dgP.x) * 0.72) * exp(-abs(dgP.y) * 0.22)
+                  + exp(-abs(dgP.y) * 0.72) * exp(-abs(dgP.x) * 0.22);
+      float dPin = exp(-dot(dgP, dgP) / 2.2);
+      float gA = clamp((dStar * 0.55 + dPin * 0.90) * collapseT, 0.0, 0.92);
+      vec3 gCol = mix(vec3(0.7882, 0.5725, 0.1804), vec3(1.0000, 0.9647, 0.8627), clamp(dPin * 1.2, 0.0, 1.0));
+      outC = blendOver(outC, vec4(gCol, gA));
     }
 
     fragColor = vec4(outC.rgb, outC.a * dlWeight);
@@ -824,6 +936,7 @@ uniform float u_themeMix;
 uniform float u_reducedMotion;
 uniform float u_variant; // 0.0 Star A, 1.0 Star B
 uniform float u_seed;
+uniform float u_starMassScale; // 0.40..2.50 (1.00 = v1.1.3 exact Golden Sun)
 
 out vec4 fragColor;
 ${GLSL_NOISE_COMMON}
@@ -838,7 +951,13 @@ void main() {
 
   float mu = sqrt(max(0.0, 1.0 - min(r2, 1.0)));
 
-  // Midnight FBM solar plasma + Eddington-quadratic limb darkening (SHADER §4.3.2)
+  vec4 sw = evalStellarWeights(u_starMassScale);
+  float dwarfT = sw.x;
+  float giantT = sw.y;
+  float collapseT = sw.z;
+  float singDepth = sw.w;
+
+  // Midnight FBM solar plasma + Eddington-quadratic limb darkening (SHADER §4.3.2, UX_SPEC_V1_2 §2.3-2.4)
   vec2 sp = p / (0.62 + 0.38 * mu);
   float t = u_plasmaTime * mix(0.13, 0.015, u_reducedMotion);
   vec2 q = vec2(
@@ -849,25 +968,69 @@ void main() {
   float limb = mix(0.30, 1.0, pow(max(mu, 1e-4), 0.58));
   float tempField = clamp(limb * (0.76 + 0.42 * plasma), 0.0, 1.0);
 
-  vec3 mnLimb  = toLinear(mix(vec3(0.7216, 0.4157, 0.1569), vec3(0.6196, 0.3059, 0.1804), u_variant));
-  vec3 mnMid   = toLinear(mix(vec3(0.9608, 0.8000, 0.4784), vec3(0.9176, 0.6902, 0.4941), u_variant));
-  vec3 mnCore  = toLinear(mix(vec3(1.0000, 0.9725, 0.9020), vec3(1.0000, 0.9490, 0.9020), u_variant));
-  vec3 mnFlare = toLinear(mix(vec3(0.9490, 0.6588, 0.2941), vec3(0.8510, 0.5490, 0.3843), u_variant));
+  vec3 mnLimbS  = mix(vec3(0.7216, 0.4157, 0.1569), vec3(0.6196, 0.3059, 0.1804), u_variant);
+  vec3 mnMidS   = mix(vec3(0.9608, 0.8000, 0.4784), vec3(0.9176, 0.6902, 0.4941), u_variant);
+  vec3 mnCoreS  = mix(vec3(1.0000, 0.9725, 0.9020), vec3(1.0000, 0.9490, 0.9020), u_variant);
+  vec3 mnFlareS = mix(vec3(0.9490, 0.6588, 0.2941), vec3(0.8510, 0.5490, 0.3843), u_variant);
+
+  mnLimbS  = mix(mnLimbS,  vec3(0.4784, 0.1569, 0.0706), dwarfT); // #7A2812
+  mnMidS   = mix(mnMidS,   vec3(0.8314, 0.4196, 0.2039), dwarfT); // #D46B34
+  mnCoreS  = mix(mnCoreS,  vec3(1.0000, 0.8745, 0.7294), dwarfT); // #FFDFBA
+  mnFlareS = mix(mnFlareS, vec3(0.7843, 0.3216, 0.1412), dwarfT); // #C85224
+
+  mnLimbS  = mix(mnLimbS,  vec3(0.2314, 0.4549, 0.7686), giantT); // #3B74C4
+  mnMidS   = mix(mnMidS,   vec3(0.6431, 0.8078, 0.9804), giantT); // #A4CEFA
+  mnCoreS  = mix(mnCoreS,  vec3(0.9569, 0.9765, 1.0000), giantT); // #F4F9FF
+  mnFlareS = mix(mnFlareS, vec3(0.4078, 0.6588, 0.9490), giantT); // #68A8F2
+
+  vec3 mnLimb  = toLinear(mnLimbS);
+  vec3 mnMid   = toLinear(mnMidS);
+  vec3 mnCore  = toLinear(mnCoreS);
+  vec3 mnFlare = toLinear(mnFlareS);
 
   vec3 mnLin = mix(mnLimb, mnMid, smoothstep(0.0, 0.52, tempField));
   mnLin = mix(mnLin, mnCore, smoothstep(0.52, 1.0, tempField));
   mnLin += mnFlare * pow(max(1.0 - mu, 1e-6), 3.0) * 0.42;
   vec3 mnCol = toSrgb(softShoulder(mnLin));
 
-  // Daylight brushed gilded brass disc + lathe sheen + iron-gall collar (SHADER §4.3.3)
+  if (collapseT > 0.001) {
+    // Midnight Singularity: obsidian event horizon (#03050A) + blazing gold-white photon ring (#FFF6DC/#F4C872)
+    vec3 horizonVoid = mix(vec3(0.0235, 0.0353, 0.0706), vec3(0.0118, 0.0196, 0.0392), smoothstep(0.0, 0.78, r));
+    float drP = (r - 0.96) / 0.055;
+    float photonRing = exp(-(drP * drP)) * mix(0.88, 1.0, singDepth);
+    float rimGlow = smoothstep(0.92, 0.995, r) * 0.76;
+    vec3 photonCol = mix(
+      vec3(1.0000, 0.9647, 0.8627), // #FFF6DC
+      vec3(0.9569, 0.7843, 0.4471), // #F4C872
+      smoothstep(0.96, 1.00, r)
+    );
+    vec3 singMn = mix(horizonVoid, photonCol, clamp(max(photonRing, rimGlow), 0.0, 1.0));
+    mnCol = mix(mnCol, singMn, collapseT);
+  }
+
+  // Daylight brushed gilded brass / copper / Prussian enamel disc -> Total Eclipse copperplate intaglio
   vec3 N = vec3(p, mu);
   vec3 Lstudio = normalize(vec3(-0.42, 0.48, 0.77));
   float spec = pow(max(dot(N, Lstudio), 1e-6), 4.5);
   float lathe = 1.0 + 0.028 * sin(r * 26.0);
 
-  vec3 dlLimb = mix(vec3(0.5608, 0.3961, 0.1255), vec3(0.5176, 0.2941, 0.1647), u_variant);
-  vec3 dlBody = mix(vec3(0.8078, 0.6118, 0.2431), vec3(0.7686, 0.4941, 0.3216), u_variant);
-  vec3 dlSpec = mix(vec3(0.9529, 0.8627, 0.6078), vec3(0.9137, 0.7216, 0.5882), u_variant);
+  vec3 dlLimb   = mix(vec3(0.5608, 0.3961, 0.1255), vec3(0.5176, 0.2941, 0.1647), u_variant);
+  vec3 dlBody   = mix(vec3(0.8078, 0.6118, 0.2431), vec3(0.7686, 0.4941, 0.3216), u_variant);
+  vec3 dlSpec   = mix(vec3(0.9529, 0.8627, 0.6078), vec3(0.9137, 0.7216, 0.5882), u_variant);
+  vec3 dlCollar = vec3(0.2392, 0.1804, 0.1059); // #3D2E1B
+  vec3 dlBevel  = vec3(0.4314, 0.3020, 0.0863); // #6E4D16
+
+  dlLimb   = mix(dlLimb,   vec3(0.4588, 0.2196, 0.1020), dwarfT); // #75381A
+  dlBody   = mix(dlBody,   vec3(0.7098, 0.3804, 0.2039), dwarfT); // #B56134
+  dlSpec   = mix(dlSpec,   vec3(0.9020, 0.7020, 0.5412), dwarfT); // #E6B38A
+  dlCollar = mix(dlCollar, vec3(0.2392, 0.1373, 0.0863), dwarfT); // #3D2316
+
+  dlLimb   = mix(dlLimb,   vec3(0.1647, 0.3020, 0.4863), giantT); // #2A4D7C
+  dlBody   = mix(dlBody,   vec3(0.3569, 0.5255, 0.7216), giantT); // #5B86B8
+  dlSpec   = mix(dlSpec,   vec3(0.8627, 0.9176, 0.9686), giantT); // #DCEAF7
+  dlCollar = mix(dlCollar, vec3(0.1176, 0.1804, 0.2667), giantT); // #1E2E44
+  dlBevel  = mix(dlBevel,  vec3(0.1412, 0.2471, 0.3882), giantT); // #243F63
+
   vec3 dlCol  = mix(dlLimb, dlBody, smoothstep(0.0, 0.68, mu));
   dlCol = mix(dlCol, dlSpec, spec * 0.72) * lathe;
 
@@ -875,12 +1038,24 @@ void main() {
   float rPx = r * u_starRadiusCss * u_dpr;
   float bevelHalf = 0.375 * u_dpr;
   float bevel = 1.0 - smoothstep(bevelHalf, bevelHalf + 0.85, abs(rPx - 0.80 * u_starRadiusCss * u_dpr));
-  dlCol = mix(dlCol, vec3(0.4314, 0.3020, 0.0863), bevel * 0.42);
+  dlCol = mix(dlCol, dlBevel, bevel * 0.42);
 
-  // Outer engraved collar at r = 1.0 (1.25 CSS px, #3D2E1B)
+  // Outer engraved collar at r = 1.0 (1.25 CSS px)
   float collarHalf = 0.625 * u_dpr;
   float collar = 1.0 - smoothstep(collarHalf, collarHalf + 0.85, abs(rPx - u_starRadiusCss * u_dpr));
-  dlCol = mix(dlCol, vec3(0.2392, 0.1804, 0.1059), collar * 0.88);
+  dlCol = mix(dlCol, dlCollar, collar * 0.88);
+
+  if (collapseT > 0.001) {
+    // Daylight Singularity: Total Solar Eclipse copperplate intaglio (#161311 disc + ivory-gold rim + #6E4D16 collar)
+    float sheenD = length(p - vec2(-0.22, 0.22));
+    vec3 singDl = mix(vec3(0.1686, 0.1451, 0.1255), vec3(0.1176, 0.1020, 0.0863), smoothstep(0.0, 0.58, sheenD)); // #2B2520 -> #1E1A16
+    singDl = mix(singDl, vec3(0.0863, 0.0745, 0.0667), smoothstep(0.55, 0.92, r)); // -> #161311
+    float rimMask = smoothstep(0.90, 0.94, r) * (1.0 - smoothstep(0.985, 1.01, r));
+    vec3 ecRimCol = mix(vec3(1.0000, 0.9647, 0.8627), vec3(0.7882, 0.5725, 0.1804), smoothstep(0.92, 0.985, r)); // #FFF6DC -> #C9922E
+    singDl = mix(singDl, ecRimCol, rimMask * 0.94);
+    singDl = mix(singDl, vec3(0.4314, 0.3020, 0.0863), collar * 0.95); // #6E4D16 engraved bronze collar
+    dlCol = mix(dlCol, singDl, collapseT);
+  }
 
   vec3 finalCol = mix(mnCol, clamp(dlCol, 0.0, 1.0), u_themeMix);
   fragColor = vec4(finalCol, disc);
@@ -1394,18 +1569,51 @@ in float v_flash;
 uniform float u_themeMix;
 uniform vec3  u_colorMn;
 uniform vec3  u_colorDl;
-uniform float u_dimFactor; // 1.0 normal, 0.40 muted/non-soloed (R2, UX_SPEC §6.15)
+uniform float u_dimFactor; // 1.0 normal, 0.40 muted/non-soloed (R2), or shooting star fadeAlpha
+uniform float u_isShootingStar; // 0.0 planet trail, 1.0 shooting star stardust ribbon (UX_SPEC_V1_2 §4.1)
+uniform float u_sparkleTime;
+uniform float u_reducedMotion;
 
 out vec4 fragColor;
 
 void main() {
-  float headFade = smoothstep(0.0, 0.035, v_s);
-  float tailFade = pow(max(1.0 - v_s, 1e-6), 1.85);
   float av = abs(v_side);
-
   float crossMn = exp(-pow(max(av, 1e-6), 2.1) * 3.1) * 0.72 + (1.0 - smoothstep(0.35, 1.0, av)) * 0.28;
   float crossDl = 1.0 - smoothstep(0.58, 1.0, av);
   float crossProf = mix(crossMn, crossDl, u_themeMix);
+
+  float mnW = 1.0 - smoothstep(0.35, 0.55, u_themeMix);
+  float dlW = smoothstep(0.45, 0.65, u_themeMix);
+
+  if (u_isShootingStar > 0.5) {
+    // Musical Shooting Star gravity-curved stardust ribbon (Midnight ice-silver / Daylight Prussian indigo)
+    float scint = mix(0.86 + 0.14 * sin(v_s * 38.0 - u_sparkleTime * 14.0), 1.0, u_reducedMotion);
+    vec3 mnS = mix(vec3(1.0000, 0.9686, 0.8863), vec3(0.8392, 0.9020, 1.0000), smoothstep(0.0, 0.35, v_s)); // #FFF7E2 -> #D6E6FF
+    mnS = mix(mnS, vec3(0.5608, 0.7059, 0.9098), smoothstep(0.35, 0.82, v_s)); // -> #8FB4E8
+    float mnA = mix(0.92, 0.56, smoothstep(0.0, 0.35, v_s));
+    mnA = mix(mnA, 0.18, smoothstep(0.35, 0.75, v_s));
+    mnA *= (1.0 - smoothstep(0.75, 1.0, v_s)) * scint * u_dimFactor * crossProf;
+
+    vec3 dlS = mix(vec3(0.1804, 0.3020, 0.4627), vec3(0.2902, 0.4392, 0.6196), smoothstep(0.0, 0.35, v_s)); // #2E4D76 -> #4A709E
+    dlS = mix(dlS, vec3(0.5490, 0.6510, 0.7686), smoothstep(0.35, 0.82, v_s)); // -> #8CA6C4
+    float dlA = mix(0.78, 0.44, smoothstep(0.0, 0.35, v_s));
+    dlA = mix(dlA, 0.14, smoothstep(0.35, 0.75, v_s));
+    dlA *= (1.0 - smoothstep(0.75, 1.0, v_s)) * u_dimFactor * crossProf;
+
+    if (u_themeMix < 0.5) {
+      float a = clamp(mnA * mnW, 0.0, 1.0);
+      if (a <= 0.002) discard;
+      fragColor = vec4(mnS * a, a);
+    } else {
+      float a = clamp(dlA * dlW, 0.0, 1.0);
+      if (a <= 0.002) discard;
+      fragColor = vec4(dlS, a);
+    }
+    return;
+  }
+
+  float headFade = smoothstep(0.0, 0.035, v_s);
+  float tailFade = pow(max(1.0 - v_s, 1e-6), 1.85);
 
   float baseAlpha = mix(0.58, 0.42, u_themeMix) * headFade * tailFade * u_dimFactor;
   vec3 mnCol = mix(u_colorMn, vec3(1.0000, 0.9412, 0.7843), v_flash * 0.68);
@@ -1413,9 +1621,6 @@ void main() {
 
   float alpha = (baseAlpha + v_flash * mix(0.36, 0.28, u_themeMix) * tailFade * u_dimFactor) * crossProf;
   if (alpha <= 0.002) discard;
-
-  float mnW = 1.0 - smoothstep(0.35, 0.55, u_themeMix);
-  float dlW = smoothstep(0.45, 0.65, u_themeMix);
 
   if (u_themeMix < 0.5) {
     // Premultiplied screen blend (ONE, ONE_MINUS_SRC_COLOR)
@@ -1605,7 +1810,63 @@ void main() {
     return;
   }
 
-  // Mode 6: Foreground 4-point brass micro-spark (first 260ms of meridian strike / merger; rotates with u_rotAngle for Arm B)
+  if (u_mode == 7) {
+    // Mode 7: Musical Shooting Star 4-point concave astroid starflare head + soft halo (UX_SPEC_V1_2 §4.1)
+    float cr7 = cos(-u_rotAngle);
+    float sr7 = sin(-u_rotAngle);
+    vec2 sp = vec2(p.x * cr7 - p.y * sr7, p.x * sr7 + p.y * cr7);
+    float ast = pow(abs(sp.x) + 1e-4, 0.58) + pow(abs(sp.y) + 1e-4, 0.58);
+    float thr = pow(7.5, 0.58);
+    float flareM = 1.0 - smoothstep(thr - 0.18, thr + 0.18, ast);
+
+    if (u_themeMix < 0.5) {
+      float halo = exp(-dot(sp, sp) / 48.0) * 0.34;
+      float coreM = 1.0 - smoothstep(1.8 - aa, 1.8 + aa, r);
+      vec3 col = vec3(0.7961, 0.8784, 1.0000) * halo; // #CBE0FF halo
+      col = mix(col, vec3(1.0000, 0.9686, 0.8863), flareM); // #FFF7E2 starflare
+      col = mix(col, vec3(1.0000, 1.0000, 1.0000), coreM);  // #FFFFFF core
+      float a = clamp(max(max(halo, flareM * 0.96), coreM) * u_alpha, 0.0, 1.0);
+      if (a <= 0.003) discard;
+      fragColor = vec4(col * a, a);
+    } else {
+      float halo = exp(-dot(sp, sp) / 36.0) * 0.26;
+      float coreM = 1.0 - smoothstep(1.5 - aa, 1.5 + aa, r);
+      vec3 col = vec3(0.7882, 0.5725, 0.1804); // #C9922E subtle gilt halo
+      float a = halo;
+      if (flareM > 0.001) {
+        float fa = flareM * 0.92;
+        float outA = fa + a * (1.0 - fa);
+        col = (vec3(0.1804, 0.3020, 0.4627) * fa + col * a * (1.0 - fa)) / max(outA, 1e-5); // #2E4D76 indigo
+        a = outA;
+      }
+      if (coreM > 0.001) {
+        float ca = coreM * 0.95;
+        float outA = ca + a * (1.0 - ca);
+        col = (vec3(0.9686, 0.9451, 0.8863) * ca + col * a * (1.0 - ca)) / max(outA, 1e-5); // #F7F1E2 pinpoint
+        a = outA;
+      }
+      a *= u_alpha;
+      if (a <= 0.003) discard;
+      fragColor = vec4(col, clamp(a, 0.0, 1.0));
+    }
+    return;
+  }
+
+  if (u_mode == 8) {
+    // Mode 8: Delicate solid expanding ring (u_ringRadiusCss > 0, stroke = u_drawProgress) OR stationary soft glow dot
+    float a = 0.0;
+    if (u_ringRadiusCss > 0.0) {
+      float halfW = max(u_drawProgress * 0.5, 0.22);
+      a = (1.0 - smoothstep(halfW - aa, halfW + aa, abs(r - u_ringRadiusCss))) * u_alpha;
+    } else {
+      a = exp(-dot(p, p) / 36.0) * u_alpha;
+    }
+    if (a <= 0.003) discard;
+    fragColor = vec4(u_color, clamp(a, 0.0, 1.0));
+    return;
+  }
+
+  // Mode 6: Foreground 4-point brass/stardust micro-spark (first 260ms meridian / 550ms pluck; rotates with u_rotAngle)
   float cr6 = cos(u_rotAngle);
   float sr6 = sin(u_rotAngle);
   vec2 sp = vec2(p.x * cr6 - p.y * sr6, p.x * sr6 + p.y * cr6);

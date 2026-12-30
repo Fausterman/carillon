@@ -303,6 +303,8 @@ export function renderPostcardPlate(canvas, snapshot, copyMeta = {}, trailBuffer
     secondArm: postcardSecondArm,
     armHandleStateCode: 0,
     armSnappedDetent: null,
+    shootingStarGlints: null,
+    launchCues: null,
     skipBackdrop: false,
     includeHeroStars: true
   });

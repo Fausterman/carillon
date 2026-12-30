@@ -16,6 +16,7 @@ import {
   SECOND_ARM_MAX_DEG,
   SECOND_ARM_DEFAULT_DEG,
   ARM_DETENT_ANGLES_DEG,
+  STAR_MASS_DEFAULT,
   clampArmBAngleDeg,
   snapArmAngle
 } from "./engine/engine.js";
@@ -78,9 +79,19 @@ export function bootCarillon() {
   let selectedBodyId = null;
   let hoveredBodyId = null;
   let highlightRingRadius = null;
-  let undoSlot = null;
+  const undoStack = [];
+  let pendingStarUndoSnapshot = null;
+  let pendingStarStartScale = null;
   let lastWrittenHash = "";
   let compactSheetHeight = 0;
+
+  function pushUndo(snap) {
+    if (!snap) return;
+    undoStack.push(snap);
+    if (undoStack.length > 20) {
+      undoStack.shift();
+    }
+  }
 
   // v1.1 Gift & Export runtime state
   let lastArmAngleDeg = SECOND_ARM_DEFAULT_DEG;
@@ -183,6 +194,7 @@ export function bootCarillon() {
   // ── 3. DOM Elements ───────────────────────────────────────────────────────
   const canvas = document.getElementById("sky");
   const armHandleEl = document.getElementById("arm-handle");
+  const starFocusEl = document.getElementById("star-focus-target");
   const topBar = document.getElementById("top-bar");
   const dockBar = document.getElementById("dock-bar");
   const restoreWrap = document.getElementById("restore-wrap");
@@ -362,7 +374,7 @@ export function bootCarillon() {
       cardVeilOpen,
       secondArm: snap.secondArm
     });
-    inspector.update(snap, theme);
+    inspector.update(snap, theme, engine.getAmbientShootingStars());
     dialogs.updateShareWavState({
       recording: isExportingWav,
       progress01: wavProgress01,
@@ -458,16 +470,22 @@ export function bootCarillon() {
   }
 
   function performUndo() {
-    if (!undoSlot) return;
+    if (undoStack.length === 0) return;
     if (input) input.cancelActiveArmDrag();
-    const saved = undoSlot;
-    undoSlot = null;
+    pendingStarUndoSnapshot = null;
+    pendingStarStartScale = null;
+    const saved = undoStack.pop();
     armGlide = null;
     const res = engine.restoreUndoSnapshot(saved);
     if (!res.ok) return;
     renderer.clearTrails();
-    selectedBodyId = null;
-    inspector.close(false);
+    if (inspector.getMode() !== "star") {
+      selectedBodyId = null;
+      inspector.close(false);
+    } else if (!res.snapshot.bodies.some((b) => b.isStar)) {
+      selectedBodyId = null;
+      inspector.close(false);
+    }
     audio.setScale(res.snapshot.scaleId);
     if (res.snapshot.secondArm && res.snapshot.secondArm.enabled) {
       lastArmAngleDeg = res.snapshot.secondArm.angleDeg;
@@ -478,10 +496,12 @@ export function bootCarillon() {
 
   function loadPresetWithUndo(presetId) {
     if (input) input.cancelActiveArmDrag();
+    pendingStarUndoSnapshot = null;
+    pendingStarStartScale = null;
     const before = engine.getSnapshot();
     const wasDirty = before.dirty;
     if (wasDirty) {
-      undoSlot = engine.captureUndoSnapshot();
+      pushUndo(engine.captureUndoSnapshot());
     }
     armGlide = null;
     const res = engine.loadPreset(presetId);
@@ -521,11 +541,13 @@ export function bootCarillon() {
 
   function resetCurrentSky() {
     if (input) input.cancelActiveArmDrag();
+    pendingStarUndoSnapshot = null;
+    pendingStarStartScale = null;
     const before = engine.getSnapshot();
     const targetPreset = before.presetId || "winter_solstice";
     const wasDirty = before.dirty;
     if (wasDirty) {
-      undoSlot = engine.captureUndoSnapshot();
+      pushUndo(engine.captureUndoSnapshot());
     }
     armGlide = null;
     const res = engine.loadPreset(targetPreset);
@@ -665,6 +687,9 @@ export function bootCarillon() {
 
   function togglePlay() {
     const paused = engine.togglePaused();
+    if (!paused) {
+      dialogs.dismissNonActionInfoToast();
+    }
     chrome.announce(paused ? STRINGS["live.paused"] : STRINGS["live.playing"]);
     syncAllUi();
   }
@@ -970,7 +995,7 @@ export function bootCarillon() {
       return;
     }
 
-    if (wasDirty) undoSlot = savedUndo;
+    if (wasDirty) pushUndo(savedUndo);
     if (applied.snapshot.secondArm && applied.snapshot.secondArm.enabled) {
       lastArmAngleDeg = applied.snapshot.secondArm.angleDeg;
     }
@@ -1063,7 +1088,7 @@ export function bootCarillon() {
       syncAllUi();
     },
     onRemove: (id) => {
-      undoSlot = engine.captureUndoSnapshot();
+      pushUndo(engine.captureUndoSnapshot());
       const res = engine.removeBody(id);
       if (!res.ok) return;
       selectedBodyId = null;
@@ -1082,6 +1107,59 @@ export function bootCarillon() {
         actionAria: STRINGS["toast.undo.label.aria"],
         onAction: performUndo
       });
+      syncAllUi();
+    },
+    onStarMassDragStart: () => {
+      pendingStarUndoSnapshot = engine.captureUndoSnapshot();
+      pendingStarStartScale = engine.getStarMassScale();
+    },
+    onStarMassChange: (scale) => {
+      engine.setStarMassScale(scale, { recordUndo: false });
+      syncAllUi();
+    },
+    onStarMassCommit: (finalScale) => {
+      const saved = pendingStarUndoSnapshot;
+      const startScale = pendingStarStartScale;
+      pendingStarUndoSnapshot = null;
+      pendingStarStartScale = null;
+      if (saved && typeof startScale === "number" && Math.abs(finalScale - startScale) >= 1e-4) {
+        pushUndo(saved);
+        const clsLabel = getCopy(`star.class.${engine.getStellarClass()}.label`);
+        chrome.announce(
+          formatCopy("star.live.mass_changed", {
+            scale: engine.getStarMassScale().toFixed(2),
+            starClass: clsLabel
+          })
+        );
+      }
+      syncAllUi();
+    },
+    onStarMassReset: () => {
+      pendingStarUndoSnapshot = null;
+      pendingStarStartScale = null;
+      const curScale = engine.getStarMassScale();
+      if (Math.abs(curScale - STAR_MASS_DEFAULT) < 0.005) return;
+      pushUndo(engine.captureUndoSnapshot());
+      const res = engine.setStarMassScale(STAR_MASS_DEFAULT, { recordUndo: true });
+      if (!res.ok) return;
+      chrome.announce(getCopy("star.live.reset"));
+      dialogs.showToast({
+        text: getCopy("star.toast.reset"),
+        variant: "info",
+        durationMs: 8000,
+        actionLabel: STRINGS["toast.undo.label"],
+        actionAria: STRINGS["toast.undo.label.aria"],
+        onAction: performUndo
+      });
+      syncAllUi();
+    },
+    onSendShootingStar: () => {
+      unlockAudioFromGesture();
+      launchUserShootingStar(null);
+    },
+    onAmbientToggle: (enabled) => {
+      engine.setAmbientShootingStars(enabled);
+      chrome.announce(enabled ? getCopy("shooting.live.ambient_on") : getCopy("shooting.live.ambient_off"));
       syncAllUi();
     },
     onClose: (returnFocusToCanvas) => {
@@ -1107,6 +1185,7 @@ export function bootCarillon() {
     whisperSlot,
     edgeChevronsEl,
     armHandleEl,
+    starFocusEl,
     popoverLayer,
     sheetScrim,
     sheetLayer,
@@ -1179,11 +1258,57 @@ export function bootCarillon() {
     return true;
   }
 
+  function selectStarAndOpenInspector(starId = null, viaKeyboard = false) {
+    if (input) input.cancelActiveArmDrag();
+    const snap = engine.getSnapshot();
+    const stars = snap.bodies.filter((b) => b.isStar);
+    if (stars.length === 0) return false;
+    const chosen = (starId && stars.find((s) => s.id === starId)) || stars[0];
+    selectedBodyId = chosen.id;
+    chrome.closePopover(false);
+    chrome.closeSheet(false);
+    dialogs.closeSharePanel(false);
+    inspector.openForStar(snap, theme, viaKeyboard, engine.getAmbientShootingStars());
+    const scaleStr = (typeof snap.starMassScale === "number" ? snap.starMassScale : STAR_MASS_DEFAULT).toFixed(2);
+    const clsLabel = getCopy(`star.class.${snap.stellarClass || "golden_sun"}.label`);
+    chrome.announce(
+      formatCopy(stars.length >= 2 ? "star.live.binary_opened" : "star.live.opened", {
+        starClass: clsLabel,
+        scale: scaleStr
+      })
+    );
+    requestAnimationFrame(() => updateSkyFraming(false));
+    syncAllUi();
+    return true;
+  }
+
+  function launchUserShootingStar(targetWorldPos = null) {
+    const snap = engine.getSnapshot();
+    if (snap.paused) {
+      dialogs.showToast({
+        text: getCopy("shooting.toast.paused"),
+        variant: "info",
+        durationMs: 4000
+      });
+      return false;
+    }
+    const res = engine.launchShootingStar(targetWorldPos);
+    if (res && res.ok) {
+      if (targetWorldPos && typeof renderer.triggerShootingStarLaunchCue === "function") {
+        renderer.triggerShootingStarLaunchCue(targetWorldPos.x, targetWorldPos.y, performance.now());
+      }
+      chrome.announce(getCopy("shooting.live.launched"));
+      return true;
+    }
+    return false;
+  }
+
   // ── Input Controller (Pointer Machine, Arm B Handle & Keyboard Shortcuts) ─
   input = createInputController({
     canvas,
     slingBadgeEl,
     armHandleEl,
+    starFocusEl,
     tooltip,
     slingVelocityGain: SLING_VELOCITY_GAIN,
     maxBodies: MAX_BODIES,
@@ -1192,8 +1317,14 @@ export function bootCarillon() {
     getAudioState: () => audio.getState(),
     isContemplating: () => contemplating,
     isCardVeilOpen: () => cardVeilOpen,
+    isInspectorOpen: () => inspector.isOpen(),
+    isModalOpen: () => dialogs.isAnyModalOpen(),
+    isHelpOpen: () => dialogs.isHelpOpen(),
+    isPopoverOrSheetOpen: () => chrome.hasOpenPopoverOrSheet(),
     onUnlockAudio: () => unlockAudioFromGesture(),
     onSelectWorld: (id, viaKb) => selectWorldAndOpenInspector(id, viaKb),
+    onSelectStar: (id, viaKb) => selectStarAndOpenInspector(id, viaKb),
+    onDoubleTapSky: (worldPt) => launchUserShootingStar(worldPt),
     onClearSelection: () => {
       if (inspector.isOpen()) {
         inspector.close(false);
@@ -1274,31 +1405,51 @@ export function bootCarillon() {
         return stepArmAngle({ delta: payload });
       }
 
+      if (action === "toggle_help") {
+        dialogs.openHelpModal(document.activeElement);
+        syncAllUi();
+        return true;
+      }
+
       if (action === "cycle_world") {
         const snap = engine.getSnapshot();
+        const stars = snap.bodies.filter((b) => b.isStar);
         const worlds = snap.bodies.filter((b) => !b.isStar);
-        if (worlds.length === 0) return true;
-        const curIdx = worlds.findIndex((b) => b.id === selectedBodyId);
+        const focusables = stars.length > 0 ? [stars[0], ...worlds] : worlds;
+        if (focusables.length === 0) return true;
+        const curIdx = focusables.findIndex((b) => b.id === selectedBodyId);
         const nextIdx =
           curIdx < 0
             ? payload > 0
               ? 0
-              : worlds.length - 1
-            : (curIdx + payload + worlds.length) % worlds.length;
-        const target = worlds[nextIdx];
+              : focusables.length - 1
+            : (curIdx + payload + focusables.length) % focusables.length;
+        const target = focusables[nextIdx];
         selectedBodyId = target.id;
-        chrome.announce(
-          formatCopy("live.world_selected", {
-            index: target.index,
-            noteSpoken: target.noteSpoken
-          })
-        );
+        if (target.isStar) {
+          chrome.announce(
+            stars.length >= 2 ? getCopy("star.target.binary_aria") : getCopy("star.target.aria")
+          );
+        } else {
+          chrome.announce(
+            formatCopy("live.world_selected", {
+              index: target.index,
+              noteSpoken: target.noteSpoken
+            })
+          );
+        }
         return true;
       }
 
       if (action === "open_selected_inspector") {
         if (selectedBodyId) {
-          selectWorldAndOpenInspector(selectedBodyId, true);
+          const snap = engine.getSnapshot();
+          const sel = snap.bodies.find((b) => b.id === selectedBodyId);
+          if (sel && sel.isStar) {
+            selectStarAndOpenInspector(sel.id, true);
+          } else {
+            selectWorldAndOpenInspector(selectedBodyId, true);
+          }
         }
         return true;
       }
@@ -1327,6 +1478,8 @@ export function bootCarillon() {
         toggleReverse();
       } else if (action === "toggle_second_arm") {
         toggleSecondArm();
+      } else if (action === "launch_shooting_star") {
+        launchUserShootingStar(null);
       }
       return true;
     }
@@ -1363,7 +1516,7 @@ export function bootCarillon() {
       });
       return;
     }
-    if (wasDirty) undoSlot = savedUndo;
+    if (wasDirty) pushUndo(savedUndo);
     if (applied.snapshot.secondArm && applied.snapshot.secondArm.enabled) {
       lastArmAngleDeg = applied.snapshot.secondArm.angleDeg;
     }
@@ -1542,6 +1695,18 @@ export function bootCarillon() {
       if (!body) return false;
       return selectWorldAndOpenInspector(body.id, false);
     },
+    getStarMassScale: () => engine.getStarMassScale(),
+    getStellarClass: () => engine.getStellarClass(),
+    setStarMassScaleForTest: (scale) => {
+      const res = engine.setStarMassScale(scale);
+      syncAllUi();
+      return res;
+    },
+    openStarInspector: (viaKeyboard = false) => selectStarAndOpenInspector(null, viaKeyboard),
+    launchShootingStarForTest: (targetWorldPos = null) => launchUserShootingStar(targetWorldPos),
+    openHelpModalForTest: () => dialogs.openHelpModal(),
+    getUndoDepth: () => undoStack.length,
+    performUndoForTest: () => performUndo(),
     triggerWavExportForTest: () => handleSaveAudio()
   });
 
@@ -1582,10 +1747,24 @@ export function bootCarillon() {
     }
 
     audio.resetFrameBudget();
-    const events = engine.step(dtSec, nowMs);
+    const events = engine.step(dtSec, nowMs, { suppressAmbient: cardVeilOpen });
     const snap = engine.getSnapshot();
     const proj = renderer.getProjection();
     const audioState = audio.getState();
+
+    // Process shooting star ring-pluck glissando events (never announce per-pluck to SR!)
+    const ssEvents = Array.isArray(events.shootingStarEvents) ? events.shootingStarEvents : [];
+    for (let i = 0; i < ssEvents.length; i += 1) {
+      const ev = ssEvents[i];
+      if (typeof renderer.triggerShootingStarGlint === "function") {
+        renderer.triggerShootingStarGlint(ev.worldX, ev.worldY, nowMs);
+      }
+      if (audioState === "running") {
+        audio.triggerShootingStarPluck(ev);
+      } else if (audioState === "locked") {
+        chrome.pulseWhisperSpeaker(nowMs);
+      }
+    }
 
     // Process meridian crossing events (Arm A "primary" + Arm B "secondary")
     for (let i = 0; i < events.meridianEvents.length; i += 1) {
@@ -1691,11 +1870,12 @@ export function bootCarillon() {
     frameState.armSnappedDetent = cardVeilOpen ? null : armHandleVisual.snappedDetent;
     renderer.render(frameState);
 
-    // Sync transparent DOM Arm B handle, off-screen chevrons & throttled inspector readouts
+    // Sync transparent DOM Arm B handle, keyboard star focus target, off-screen chevrons & throttled inspector
     chrome.updateArmHandlePosition(renderer, snap);
+    chrome.updateStarFocusTarget(renderer, snap);
     chrome.updateEdgeChevrons(snap, renderer);
     if (inspector.isOpen()) {
-      inspector.update(snap, theme);
+      inspector.update(snap, theme, engine.getAmbientShootingStars());
     }
 
     window.requestAnimationFrame(tick);
